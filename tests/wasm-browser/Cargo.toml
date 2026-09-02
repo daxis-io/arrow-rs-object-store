@@ -1,0 +1,18 @@
+[package]
+name = "object-store-wasm-browser"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[workspace]
+resolver = "2"
+
+[dependencies]
+futures-util = "0.3"
+gloo-timers = { version = "0.3", features = ["futures"] }
+object_store = { path = "../..", version = "=0.14.1", default-features = false, features = ["http-base", "reqwest", "web"] }
+wasm-bindgen = "=0.2.114"
+wasm-bindgen-futures = "=0.4.64"

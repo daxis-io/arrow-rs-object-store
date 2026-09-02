@@ -1,0 +1,216 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use futures_util::StreamExt;
+use futures_util::future::{Either, select};
+use gloo_timers::future::TimeoutFuture;
+use object_store::client::{GetResponseError, HttpError, HttpErrorKind};
+use object_store::http::{HttpBuilder, HttpStore};
+use object_store::path::Path;
+use object_store::{
+    BackoffConfig, ClientOptions, Error, GetOptions, GetRange, GetResultPayload, ObjectStore,
+    RetryConfig,
+};
+use std::error::Error as StdError;
+use std::time::Duration;
+use wasm_bindgen::prelude::*;
+
+fn retry_config(backoff_ms: u64) -> RetryConfig {
+    RetryConfig {
+        backoff: BackoffConfig {
+            init_backoff: Duration::from_millis(backoff_ms),
+            max_backoff: Duration::from_millis(backoff_ms),
+            base: 1.,
+        },
+        max_retries: 2,
+        retry_timeout: Duration::from_secs(10),
+    }
+}
+
+fn store(base_url: &str, backoff_ms: u64) -> Result<HttpStore, Error> {
+    HttpBuilder::new()
+        .with_url(base_url)
+        .with_client_options(ClientOptions::new().with_allow_http(true))
+        .with_retry(retry_config(backoff_ms))
+        .build()
+}
+
+fn js_error(error: impl std::fmt::Display) -> JsValue {
+    JsValue::from_str(&error.to_string())
+}
+
+fn invalid_response(error: Error) -> Result<Box<GetResponseError>, JsValue> {
+    match error {
+        Error::InvalidGetResponse { source, .. } => Ok(source),
+        error => Err(js_error(format!(
+            "expected InvalidGetResponse, got {error:?}"
+        ))),
+    }
+}
+
+fn has_opaque_transport(error: &(dyn StdError + 'static)) -> bool {
+    let mut current = Some(error);
+    while let Some(source) = current {
+        if source
+            .downcast_ref::<HttpError>()
+            .is_some_and(|error| error.kind() == HttpErrorKind::OpaqueTransport)
+        {
+            return true;
+        }
+        current = source.source();
+    }
+    false
+}
+
+async fn ranged_bytes(base_url: &str, case: &str) -> Result<Vec<u8>, Error> {
+    let store = store(base_url, 20)?;
+    store
+        .get_opts(
+            &Path::from(case),
+            GetOptions::new().with_range(Some(GetRange::Bounded(0..10))),
+        )
+        .await?
+        .bytes()
+        .await
+        .map(|bytes| bytes.to_vec())
+}
+
+async fn expect_response_error(base_url: &str, case: &str) -> Result<String, JsValue> {
+    let error = ranged_bytes(base_url, case)
+        .await
+        .expect_err("protocol case must fail");
+    let error = invalid_response(error)?;
+    let expected = match case {
+        "missing-etag" | "weak-etag" => {
+            matches!(*error, GetResponseError::StrongValidatorRequired { .. })
+        }
+        "changed-etag" | "missing-resume-etag" | "weak-resume-etag" => {
+            matches!(*error, GetResponseError::ChangedValidator { .. })
+        }
+        "resume-200" => matches!(*error, GetResponseError::NonPartialResponse { .. }),
+        "shifted-range" | "enclosing-range" => {
+            matches!(*error, GetResponseError::UnexpectedContentRange { .. })
+        }
+        "changed-size" => matches!(*error, GetResponseError::ChangedObjectSize { .. }),
+        "missing-content-range" => matches!(*error, GetResponseError::MissingContentRange),
+        "malformed-content-range" => {
+            matches!(*error, GetResponseError::MalformedContentRange { .. })
+        }
+        "wrong-content-length" => {
+            matches!(*error, GetResponseError::UnexpectedContentLength { .. })
+        }
+        "encoded-response" => matches!(*error, GetResponseError::EncodedRangeResponse { .. }),
+        "truncated-exhausted" => matches!(*error, GetResponseError::TruncatedBody { .. }),
+        _ => false,
+    };
+    if expected {
+        Ok(format!("typed:{case}"))
+    } else {
+        Err(js_error(format!("wrong typed error for {case}: {error:?}")))
+    }
+}
+
+async fn cancel_before_headers(base_url: &str) -> Result<String, JsValue> {
+    let store = store(base_url, 20).map_err(js_error)?;
+    let path = Path::from("cancel-before-headers");
+    let request = Box::pin(store.get_opts(
+        &path,
+        GetOptions::new().with_range(Some(GetRange::Bounded(0..10))),
+    ));
+    let timeout = Box::pin(TimeoutFuture::new(75));
+    match select(request, timeout).await {
+        Either::Left((result, _)) => {
+            return Err(js_error(format!(
+                "request completed before cancellation: {result:?}"
+            )));
+        }
+        Either::Right(((), pending)) => drop(pending),
+    }
+    TimeoutFuture::new(300).await;
+    Ok("cancelled-before-headers".into())
+}
+
+async fn cancel_mid_body(base_url: &str) -> Result<String, JsValue> {
+    let store = store(base_url, 20).map_err(js_error)?;
+    let result = store
+        .get_opts(
+            &Path::from("cancel-mid-body"),
+            GetOptions::new().with_range(Some(GetRange::Bounded(0..131_072))),
+        )
+        .await
+        .map_err(js_error)?;
+    let GetResultPayload::Stream(mut stream) = result.payload;
+    let first = stream
+        .next()
+        .await
+        .ok_or_else(|| js_error("body ended before first chunk"))?
+        .map_err(js_error)?;
+    if first.is_empty() || first.len() >= 131_072 {
+        return Err(js_error("browser did not expose a partial body chunk"));
+    }
+    drop(stream);
+    TimeoutFuture::new(300).await;
+    Ok("cancelled-mid-body".into())
+}
+
+async fn cancel_during_backoff(base_url: &str) -> Result<String, JsValue> {
+    let store = store(base_url, 600).map_err(js_error)?;
+    let path = Path::from("cancel-during-backoff");
+    let request = Box::pin(store.get_opts(
+        &path,
+        GetOptions::new().with_range(Some(GetRange::Bounded(0..10))),
+    ));
+    let timeout = Box::pin(TimeoutFuture::new(100));
+    match select(request, timeout).await {
+        Either::Left((result, _)) => {
+            return Err(js_error(format!(
+                "request completed before backoff cancellation: {result:?}"
+            )));
+        }
+        Either::Right(((), pending)) => drop(pending),
+    }
+    TimeoutFuture::new(750).await;
+    Ok("cancelled-during-backoff".into())
+}
+
+/// Runs one deterministic browser qualification case.
+#[wasm_bindgen]
+pub async fn run_case(base_url: String, case: String) -> Result<String, JsValue> {
+    match case.as_str() {
+        "initial-success" | "transient-status" | "resume-success" => {
+            let bytes = ranged_bytes(&base_url, &case).await.map_err(js_error)?;
+            if bytes == b"helloworld" {
+                Ok(format!("bytes:{case}"))
+            } else {
+                Err(js_error(format!("wrong bytes for {case}: {bytes:?}")))
+            }
+        }
+        "cors-rejection" => match ranged_bytes(&base_url, &case).await {
+            Ok(bytes) => Err(js_error(format!(
+                "CORS rejection unexpectedly returned {bytes:?}"
+            ))),
+            Err(error) if has_opaque_transport(&error) => Ok("opaque:cors-rejection".into()),
+            Err(error) => Err(js_error(format!(
+                "CORS rejection was not opaque transport: {error:?}"
+            ))),
+        },
+        "cancel-before-headers" => cancel_before_headers(&base_url).await,
+        "cancel-mid-body" => cancel_mid_body(&base_url).await,
+        "cancel-during-backoff" => cancel_during_backoff(&base_url).await,
+        _ => expect_response_error(&base_url, &case).await,
+    }
+}

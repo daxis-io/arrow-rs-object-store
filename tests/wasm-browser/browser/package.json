@@ -1,0 +1,13 @@
+{
+  "name": "object-store-wasm-browser-tests",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bash ./build.sh",
+    "test:server": "node --test ./server.test.mjs",
+    "verify": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.57.0"
+  }
+}

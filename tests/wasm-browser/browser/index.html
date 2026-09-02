@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8"><title>object_store WASM qualification</title></head>
+  <body>
+    <script type="module">
+      import init, { run_case } from "/pkg/object_store_wasm_browser.js";
+      window.objectStoreWasmReady = (async () => {
+        await navigator.serviceWorker.register("/service-worker.js", { scope: "/" });
+        await navigator.serviceWorker.ready;
+        await init();
+        window.runObjectStoreCase = run_case;
+      })();
+    </script>
+  </body>
+</html>
