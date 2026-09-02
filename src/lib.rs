@@ -728,10 +728,7 @@ pub mod delimited;
 pub mod gcp;
 #[cfg(feature = "http-base")]
 pub mod http;
-#[cfg(all(
-    feature = "tokio",
-    not(all(target_arch = "wasm32", target_os = "unknown"))
-))]
+#[cfg(feature = "tokio")]
 pub mod limit;
 #[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
 pub mod local;
@@ -741,10 +738,7 @@ pub mod prefix;
 pub mod registry;
 #[cfg(feature = "cloud-base")]
 pub mod signer;
-#[cfg(all(
-    feature = "tokio",
-    not(all(target_arch = "wasm32", target_os = "unknown"))
-))]
+#[cfg(feature = "tokio")]
 pub mod throttle;
 
 #[cfg(any(feature = "cloud-base", feature = "http-base"))]
@@ -2284,10 +2278,7 @@ pub enum Error {
     },
 
     /// Error when `tokio::spawn` failed
-    #[cfg(all(
-        feature = "tokio",
-        not(all(target_arch = "wasm32", target_os = "unknown"))
-    ))]
+    #[cfg(feature = "tokio")]
     #[error("Error joining spawned task: {}", source)]
     JoinError {
         /// The wrapped error

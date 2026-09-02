@@ -59,6 +59,16 @@ supplies JavaScript futures, timers, time, and jitter. It does not select
 Tokio, Hyper, a native TLS implementation, or filesystem support. TLS is
 provided by the browser.
 
+The upstream-compatible default-feature build also compiles for this target:
+
+```
+cargo build -p object_store --target wasm32-unknown-unknown
+```
+
+This compatibility build retains the Tokio-owned public API surface. It is not
+the canonical browser runtime profile and does not qualify filesystem or Tokio
+writer behavior in browsers.
+
 The `http` shorthand remains the batteries-included native profile. It is not
 the browser profile because it also selects native runtime, TLS, and
 cryptography capabilities. Browser writes, cloud-provider authentication, and

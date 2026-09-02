@@ -15,24 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#[cfg(all(
-    feature = "tokio",
-    not(all(target_arch = "wasm32", target_os = "unknown"))
-))]
+#[cfg(feature = "tokio")]
 use std::task::{Context, Poll};
 
-#[cfg(all(
-    feature = "tokio",
-    not(all(target_arch = "wasm32", target_os = "unknown"))
-))]
+#[cfg(feature = "tokio")]
 use crate::PutPayloadMut;
 use crate::{PutPayload, PutResult, Result};
 use async_trait::async_trait;
 use futures_util::future::BoxFuture;
-#[cfg(all(
-    feature = "tokio",
-    not(all(target_arch = "wasm32", target_os = "unknown"))
-))]
+#[cfg(feature = "tokio")]
 use tokio::task::JoinSet;
 
 /// An upload part request
@@ -127,10 +118,7 @@ impl<W: MultipartUpload + ?Sized> MultipartUpload for Box<W> {
 /// [`Sink`] this back pressure is optional, allowing integration with synchronous producers
 ///
 /// [`Sink`]: futures_util::sink::Sink
-#[cfg(all(
-    feature = "tokio",
-    not(all(target_arch = "wasm32", target_os = "unknown"))
-))]
+#[cfg(feature = "tokio")]
 #[derive(Debug)]
 pub struct WriteMultipart {
     upload: Box<dyn MultipartUpload>,
@@ -142,10 +130,7 @@ pub struct WriteMultipart {
     tasks: JoinSet<Result<()>>,
 }
 
-#[cfg(all(
-    feature = "tokio",
-    not(all(target_arch = "wasm32", target_os = "unknown"))
-))]
+#[cfg(feature = "tokio")]
 impl WriteMultipart {
     /// Create a new [`WriteMultipart`] that will upload using 5MB chunks
     pub fn new(upload: Box<dyn MultipartUpload>) -> Self {
