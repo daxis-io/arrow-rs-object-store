@@ -529,6 +529,8 @@
 //!   credentials, retry, etc.) and intentionally does *not* depend on
 //!   `reqwest` or a cryptography provider.
 //! * `reqwest` enables the built-in [`reqwest`]-based [`HttpConnector`].
+//! * `web` enables the JavaScript futures, timers, time, and jitter needed by
+//!   the browser Fetch transport on `wasm32-unknown-unknown`.
 //! * `aws-lc-rs` and `ring` each provide a bundled [`client::CryptoProvider`].
 //! * `<provider>-base` (`aws-base`, `azure-base`, `gcp-base`, `http-base`)
 //!   adds the implementation specific logic on top of `cloud-base` without pulling in
@@ -544,17 +546,18 @@
 //! | `aws` | `aws-base` + `reqwest` + `aws-lc-rs` | Amazon S3 with the built-in HTTP transport. |
 //! | `azure` | `azure-base` + `reqwest` + `aws-lc-rs` | Azure Blob Storage with the built-in HTTP transport. |
 //! | `gcp` | `gcp-base` + `reqwest` + `aws-lc-rs` | Google Cloud Storage with the built-in HTTP transport. |
-//! | `http` | `http-base` + `reqwest` + `aws-lc-rs` | HTTP/WebDAV with the built-in HTTP transport. |
+//! | `http` | `http-base` + `reqwest` + `aws-lc-rs` | HTTP/WebDAV with the batteries-included native transport. Use `http-base,reqwest,web` in browsers. |
 //! | `aws-base` |  | S3 without `reqwest` or crypto; supply your own [`HttpConnector`] and [`client::CryptoProvider`]. |
 //! | `azure-base` |  | Azure without `reqwest` or crypto; supply your own [`HttpConnector`] and [`client::CryptoProvider`]. |
 //! | `gcp-base` |  | GCS without `reqwest` or crypto; supply your own [`HttpConnector`] and [`client::CryptoProvider`]. |
-//! | `http-base` |  | HTTP/WebDAV without `reqwest`; supply your own [`HttpConnector`]. |
+//! | `http-base` |  | Host-neutral HTTP/WebDAV request and response logic without a transport; supply [`HttpConnector`] or add `reqwest`. |
 //!
 //! ## Transport and crypto features
 //!
 //! | Feature | Description |
 //! | --- | --- |
 //! | `reqwest` | Enables the [`reqwest`]-based [`HttpConnector`]. Enabled automatically by `aws`, `azure`, `gcp`, and `http`. |
+//! | `web` | JavaScript futures, timers, time, and jitter for `wasm32-unknown-unknown`. Pair with `http-base,reqwest` for browser Fetch. |
 //! | `aws-lc-rs` | Bundled [`aws-lc-rs`]-based [`client::CryptoProvider`]. The default for the batteries-included provider features. |
 //! | `ring` | Bundled [`ring`]-based [`client::CryptoProvider`], e.g. for WASM targets. |
 //! | `cloud-base` | Shared cloud-provider implementation. Enabled automatically by `*-base` features; usually not enabled directly. |
@@ -564,13 +567,14 @@
 //! | Feature | Description |
 //! | --- | --- |
 //! | `fs` *(default)* | Local filesystem store via [`LocalFileSystem`](local::LocalFileSystem). |
-//! | `tokio` | Enables Tokio-based utilities such as [`BufReader`](buffered::BufReader) and [`BufWriter`](buffered::BufWriter). Pulled in automatically by `fs` and the `*-base` features. |
+//! | `tokio` | Enables Tokio-based utilities such as [`BufReader`](buffered::BufReader) and [`BufWriter`](buffered::BufWriter). Pulled in automatically by `fs` and cloud-provider base features, but not `http-base`. |
 //! | `integration` | Exposes the [`integration`] module, a reusable test suite for verifying custom [`ObjectStore`] implementations. Not API-stable. |
 //!
 //! ## Selecting a `reqwest` TLS backend
 //!
-//! `reqwest` needs a TLS backend to compile, so whenever you enable the `reqwest` feature directly
-//! you must also enable one of `reqwest`'s TLS features:
+//! Native `reqwest` needs a TLS backend, so native builds that enable the
+//! `reqwest` feature directly must also enable one of its TLS features. Browser
+//! Fetch uses the browser's TLS stack and must not select one of these:
 //!
 //! | reqwest feature | TLS stack | Notes |
 //! | --- | --- | --- |
@@ -594,6 +598,22 @@
 //! ```toml
 //! object_store = { default-features = false, features = ["aws-base", "reqwest", "reqwest/native-tls", "ring"] }
 //! ```
+//!
+//! Native HTTP/WebDAV with the batteries-included transport:
+//! ```toml
+//! object_store = { default-features = false, features = ["http"] }
+//! ```
+//!
+//! Browser HTTP GET and range reads using Fetch:
+//! ```toml
+//! object_store = { default-features = false, features = ["http-base", "reqwest", "web"] }
+//! ```
+//!
+//! This canonical browser profile keeps Tokio, Hyper, native TLS,
+//! cryptography providers, and filesystem support out of the production WASM
+//! closure. `web` is also required when a custom browser connector should use
+//! object_store's delayed retries. Browser writes, cloud-provider
+//! authentication, and provider-specific behavior are outside this profile.
 //!
 //! [rustls]: https://crates.io/crates/rustls/
 //!

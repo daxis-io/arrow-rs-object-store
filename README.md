@@ -44,11 +44,32 @@ See [CONTRIBUTING.md] to learn how to contribute to this project.
 
 ## Support for `wasm32-unknown-unknown` target
 
-It's possible to build `object_store` for the `wasm32-unknown-unknown` target, however the cloud storage features `aws`, `azure`, `gcp`, and `http` are not supported.
+Browser HTTP GET and range reads are available on `wasm32-unknown-unknown`
+through the browser's Fetch API. Select the browser host capabilities
+explicitly and disable the default filesystem feature:
 
 ```
-cargo build -p object_store --target wasm32-unknown-unknown
+cargo build -p object_store --target wasm32-unknown-unknown \
+  --no-default-features --features http-base,reqwest,web
 ```
+
+This is the canonical browser profile. `http-base` owns target-neutral HTTP
+types and retry policy, `reqwest` supplies the Fetch connector, and `web`
+supplies JavaScript futures, timers, time, and jitter. It does not select
+Tokio, Hyper, a native TLS implementation, or filesystem support. TLS is
+provided by the browser.
+
+The `http` shorthand remains the batteries-included native profile. It is not
+the browser profile because it also selects native runtime, TLS, and
+cryptography capabilities. Browser writes, cloud-provider authentication, and
+provider-specific behavior are not claimed by the profile above.
+
+For a transport supplied by the application, use `http-base` without
+`reqwest` and pass an [`HttpConnector`]. On a browser target, add `web` when
+object_store should perform delayed retries; without `web`, delayed retry
+fails closed instead of silently busy-waiting.
+
+[`HttpConnector`]: https://docs.rs/object_store/latest/object_store/client/trait.HttpConnector.html
 
 ## Disabling `reqwest`
 
