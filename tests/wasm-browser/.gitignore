@@ -1,0 +1,4 @@
+node_modules/
+browser/pkg/
+browser/playwright-report/
+browser/test-results/
