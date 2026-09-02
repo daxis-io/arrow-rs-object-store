@@ -39,6 +39,7 @@ pub(crate) mod runtime;
 pub(crate) mod pagination;
 
 pub(crate) mod get;
+pub use get::GetResponseError;
 
 #[cfg(any(feature = "aws-base", feature = "gcp-base", feature = "azure-base"))]
 pub(crate) mod list;
@@ -1008,6 +1009,10 @@ impl GetOptionsExt for HttpRequestBuilder {
 
         if let Some(range) = range {
             self = self.header(RANGE, range.to_string());
+        }
+
+        if let Some(if_range) = extensions.get::<get::IfRange>() {
+            self = self.header(IF_RANGE, if_range.0.as_str());
         }
 
         if let Some(tag) = if_match {

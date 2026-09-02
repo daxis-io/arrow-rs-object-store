@@ -46,9 +46,6 @@ enum Error {
     #[error("Request error: {}", source)]
     Reqwest { source: HttpError },
 
-    #[error("Range request not supported by {}", href)]
-    RangeNotSupported { href: String },
-
     #[error("Error decoding PROPFIND response: {}", source)]
     InvalidPropFind { source: quick_xml::de::DeError },
 
@@ -378,7 +375,6 @@ impl GetClient for Client {
             true => Method::HEAD,
             false => Method::GET,
         };
-        let has_range = options.range.is_some();
         let builder = self.client.request(method, url);
 
         let res = builder
@@ -401,16 +397,8 @@ impl GetClient for Client {
                 .into(),
             })?;
 
-        // We expect a 206 Partial Content response if a range was requested
-        // a 200 OK response would indicate the server did not fulfill the request
-        if has_range && res.status() != StatusCode::PARTIAL_CONTENT {
-            return Err(crate::Error::NotSupported {
-                source: Box::new(Error::RangeNotSupported {
-                    href: path.to_string(),
-                }),
-            });
-        }
-
+        // Range response semantics are validated centrally by GetClientExt so
+        // every HTTP-backed store returns the same public typed error.
         Ok(res)
     }
 }

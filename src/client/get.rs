@@ -17,7 +17,7 @@
 
 use crate::client::header::{HeaderConfig, get_etag, header_meta};
 use crate::client::retry::RetryContext;
-use crate::client::{HttpResponse, HttpResponseBody};
+use crate::client::{HttpError, HttpErrorKind, HttpResponse, HttpResponseBody};
 use crate::path::Path;
 use crate::{
     Attribute, Attributes, GetOptions, GetRange, GetResult, GetResultPayload, ObjectMeta, Result,
@@ -30,8 +30,8 @@ use futures_util::stream::BoxStream;
 use http::StatusCode;
 use http::header::ToStrError;
 use http::header::{
-    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_RANGE,
-    CONTENT_TYPE,
+    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_LENGTH,
+    CONTENT_RANGE, CONTENT_TYPE,
 };
 use http_body_util::BodyExt;
 use std::ops::Range;
@@ -76,6 +76,7 @@ impl<T: GetClient> GetClientExt for Arc<T> {
     }
 }
 
+#[derive(Debug, Clone)]
 struct ContentRange {
     /// The range of the object returned
     range: Range<u64>,
@@ -96,17 +97,129 @@ impl ContentRange {
 
         let start = start_s.parse().ok()?;
         let end: u64 = end_s.parse().ok()?;
+        let end = end.checked_add(1)?;
+
+        if start >= end || end > size {
+            return None;
+        }
 
         Some(Self {
             size,
-            range: start..end + 1,
+            range: start..end,
         })
     }
 }
 
-/// A specialized `Error` for get-related errors
+#[derive(Debug, Clone)]
+pub(crate) struct IfRange(pub(crate) String);
+
+/// Classifies a malformed or unsafe HTTP response to a GET request.
+///
+/// These errors are independent of the HTTP transport and are returned through
+/// [`crate::Error::InvalidGetResponse`].
 #[derive(Debug, thiserror::Error)]
-enum GetResultError {
+#[non_exhaustive]
+pub enum GetResponseError {
+    /// A range request did not receive `206 Partial Content`.
+    #[error("range request received non-partial HTTP status {status}")]
+    NonPartialResponse {
+        /// The unexpected HTTP status.
+        status: StatusCode,
+    },
+
+    /// The response omitted `Content-Range`.
+    #[error("Content-Range header not present in partial response")]
+    MissingContentRange,
+
+    /// The response contained an invalid `Content-Range` value.
+    #[error("malformed Content-Range header: {actual:?}")]
+    MalformedContentRange {
+        /// The visible header value, or `None` when it was not valid text.
+        actual: Option<String>,
+    },
+
+    /// The response range did not exactly match the requested interval.
+    #[error("requested Content-Range {expected:?}, got {actual:?}")]
+    UnexpectedContentRange {
+        /// The exact requested range.
+        expected: Range<u64>,
+        /// The range declared by the response.
+        actual: Range<u64>,
+    },
+
+    /// A resumed response changed the full object size.
+    #[error("resumed response changed object size from {expected} to {actual}")]
+    ChangedObjectSize {
+        /// The original full object size.
+        expected: u64,
+        /// The resumed response's full object size.
+        actual: u64,
+    },
+
+    /// A range response omitted `Content-Length`.
+    #[error("Content-Length header not present in range response")]
+    MissingContentLength,
+
+    /// A range response contained an invalid `Content-Length` value.
+    #[error("invalid Content-Length header: {actual:?}")]
+    InvalidContentLength {
+        /// The visible header value, or `None` when it was not valid text.
+        actual: Option<String>,
+    },
+
+    /// `Content-Length` did not equal the exact response-range length.
+    #[error("range response declared {actual} bytes, expected {expected}")]
+    UnexpectedContentLength {
+        /// The exact length implied by `Content-Range`.
+        expected: u64,
+        /// The declared response length.
+        actual: u64,
+    },
+
+    /// A range response was content-encoded instead of identity encoded.
+    #[error("range response used non-identity Content-Encoding {actual:?}")]
+    EncodedRangeResponse {
+        /// The visible encoding value, or `None` when it was not valid text.
+        actual: Option<String>,
+    },
+
+    /// A body retry could not safely resume without a syntactically strong ETag.
+    #[error("safe range resumption requires a strong ETag, got {actual:?}")]
+    StrongValidatorRequired {
+        /// The original ETag, if one was present.
+        actual: Option<String>,
+    },
+
+    /// A resumed response did not preserve the original strong ETag.
+    #[error("resumed response changed validator from {expected} to {actual:?}")]
+    ChangedValidator {
+        /// The original strong ETag.
+        expected: String,
+        /// The resumed response ETag, if present.
+        actual: Option<String>,
+    },
+
+    /// A response body ended before its exact expected end offset.
+    #[error("response body ended at byte {actual}, expected byte {expected}")]
+    TruncatedBody {
+        /// The expected exclusive end offset.
+        expected: u64,
+        /// The actual exclusive end offset reached.
+        actual: u64,
+    },
+
+    /// A response body frame crossed its exact expected end offset.
+    #[error("response body reached byte {actual}, beyond expected byte {expected}")]
+    BodyTooLong {
+        /// The expected exclusive end offset.
+        expected: u64,
+        /// The exclusive end offset the rejected frame would reach.
+        actual: u64,
+    },
+}
+
+#[derive(Debug, thiserror::Error)]
+enum GetMetadataError {
     #[error(transparent)]
     Header {
         #[from]
@@ -118,18 +231,6 @@ enum GetResultError {
         #[from]
         source: crate::util::InvalidGetRange,
     },
-
-    #[error("Received non-partial response when range requested")]
-    NotPartial,
-
-    #[error("Content-Range header not present in partial response")]
-    NoContentRange,
-
-    #[error("Failed to parse value for CONTENT_RANGE header: \"{value}\"")]
-    ParseContentRange { value: String },
-
-    #[error("Content-Range header contained non UTF-8 characters")]
-    InvalidContentRange { source: ToStrError },
 
     #[error("Cache-Control header contained non UTF-8 characters")]
     InvalidCacheControl { source: ToStrError },
@@ -149,11 +250,8 @@ enum GetResultError {
     #[error("Metadata value for \"{key:?}\" contained non UTF-8 characters")]
     InvalidMetadata { key: String },
 
-    #[error("Requested {expected:?}, got {actual:?}")]
-    UnexpectedRange {
-        expected: Range<u64>,
-        actual: Range<u64>,
-    },
+    #[error(transparent)]
+    InvalidResponse(#[from] GetResponseError),
 }
 
 /// Retry context for a streaming get request
@@ -167,7 +265,7 @@ struct GetContext<T: GetClient> {
 impl<T: GetClient> GetContext<T> {
     async fn get_result(mut self) -> Result<GetResult> {
         if let Some(r) = &self.options.range {
-            r.is_valid().map_err(Self::err)?;
+            r.is_valid().map_err(Self::generic_err)?;
         }
 
         let request = self
@@ -182,10 +280,11 @@ impl<T: GetClient> GetContext<T> {
             self.options.range.as_ref(),
             &parts,
         )
-        .map_err(Self::err)?;
+        .map_err(|error| Self::metadata_err(&self.location, error))?;
 
-        let attributes = get_attributes(T::HEADER_CONFIG, &parts.headers).map_err(Self::err)?;
-        let stream = self.retry_stream(body, meta.e_tag.clone(), range.clone());
+        let attributes =
+            get_attributes(T::HEADER_CONFIG, &parts.headers).map_err(Self::generic_err)?;
+        let stream = self.retry_stream(body, meta.e_tag.clone(), range.clone(), meta.size);
 
         Ok(GetResult {
             payload: GetResultPayload::Stream(stream),
@@ -201,21 +300,73 @@ impl<T: GetClient> GetContext<T> {
         body: HttpResponseBody,
         etag: Option<String>,
         range: Range<u64>,
+        object_size: u64,
     ) -> BoxStream<'static, Result<Bytes>> {
         futures_util::stream::try_unfold(
-            (self, body, etag, range),
-            |(mut ctx, mut body, etag, mut range)| async move {
-                while let Some(ret) = body.frame().await {
+            (self, body, etag, range, object_size),
+            |(mut ctx, mut body, etag, mut range, object_size)| async move {
+                loop {
+                    let ret = match body.frame().await {
+                        Some(ret) => ret,
+                        None if range.start == range.end => return Ok(None),
+                        None if !ctx.retry_ctx.exhausted() => match etag.as_deref() {
+                            Some(etag) if is_strong_etag(etag) => Err(HttpError::new(
+                                HttpErrorKind::Interrupted,
+                                GetResponseError::TruncatedBody {
+                                    expected: range.end,
+                                    actual: range.start,
+                                },
+                            )),
+                            _ => {
+                                return Err(Self::response_err(
+                                    &ctx.location,
+                                    GetResponseError::StrongValidatorRequired { actual: etag },
+                                ));
+                            }
+                        },
+                        None => {
+                            return Err(Self::response_err(
+                                &ctx.location,
+                                GetResponseError::TruncatedBody {
+                                    expected: range.end,
+                                    actual: range.start,
+                                },
+                            ));
+                        }
+                    };
                     match (ret, &etag) {
                         (Ok(frame), _) => match frame.into_data() {
                             Ok(bytes) => {
-                                range.start += bytes.len() as u64;
-                                return Ok(Some((bytes, (ctx, body, etag, range))));
+                                let next = range
+                                    .start
+                                    .checked_add(bytes.len() as u64)
+                                    .ok_or_else(|| {
+                                        Self::response_err(
+                                            &ctx.location,
+                                            GetResponseError::BodyTooLong {
+                                                expected: range.end,
+                                                actual: u64::MAX,
+                                            },
+                                        )
+                                    })?;
+                                if next > range.end {
+                                    return Err(Self::response_err(
+                                        &ctx.location,
+                                        GetResponseError::BodyTooLong {
+                                            expected: range.end,
+                                            actual: next,
+                                        },
+                                    ));
+                                }
+                                range.start = next;
+                                return Ok(Some((bytes, (ctx, body, etag, range, object_size))));
                             }
                             Err(_) => continue, // Isn't data frame
                         },
                         // Retry all response body errors
-                        (Err(e), Some(etag)) if !ctx.retry_ctx.exhausted() => {
+                        (Err(e), Some(etag))
+                            if is_strong_etag(etag) && !ctx.retry_ctx.exhausted() =>
+                        {
                             let sleep = ctx.retry_ctx.backoff();
                             info!(
                                 "Encountered error while reading response body: {}. Retrying in {}s",
@@ -223,84 +374,110 @@ impl<T: GetClient> GetContext<T> {
                                 sleep.as_secs_f32()
                             );
 
-                            ctx.retry_ctx.sleep(sleep).await.map_err(Self::err)?;
+                            ctx.retry_ctx.sleep(sleep).await.map_err(Self::generic_err)?;
 
-                            let options = GetOptions {
+                            let mut options = GetOptions {
                                 range: Some(GetRange::Bounded(range.clone())),
                                 ..ctx.options.clone()
                             };
+                            options.extensions.insert(IfRange(etag.clone()));
 
                             // Note: this will potentially retry internally if applicable
                             let request = ctx
                                 .client
                                 .get_request(&mut ctx.retry_ctx, &ctx.location, options)
-                                .await
-                                .map_err(Self::err)?;
+                                .await?;
 
                             let (parts, retry_body) = request.into_parts();
-                            let retry_etag = get_etag(&parts.headers).map_err(Self::err)?;
-
-                            if etag != &retry_etag {
-                                // Return the original error
-                                return Err(Self::err(e));
+                            if parts.status != StatusCode::PARTIAL_CONTENT {
+                                return Err(Self::response_err(
+                                    &ctx.location,
+                                    GetResponseError::NonPartialResponse {
+                                        status: parts.status,
+                                    },
+                                ));
                             }
 
-                            // Validate the Content-Range of the retry response
-                            let content_range =
-                                parse_range(&parts.headers).map_err(Self::err)?;
+                            let retry_etag = match get_etag(&parts.headers) {
+                                Ok(etag) => Some(etag),
+                                Err(crate::client::header::Error::MissingEtag) => None,
+                                Err(error) => return Err(Self::generic_err(error)),
+                            };
+
+                            if retry_etag.as_deref() != Some(etag) {
+                                return Err(Self::response_err(
+                                    &ctx.location,
+                                    GetResponseError::ChangedValidator {
+                                        expected: etag.clone(),
+                                        actual: retry_etag,
+                                    },
+                                ));
+                            }
+
+                            let content_range = validate_range_response(&parts.headers)
+                                .map_err(|error| Self::response_err(&ctx.location, error))?;
+                            if content_range.size != object_size {
+                                return Err(Self::response_err(
+                                    &ctx.location,
+                                    GetResponseError::ChangedObjectSize {
+                                        expected: object_size,
+                                        actual: content_range.size,
+                                    },
+                                ));
+                            }
                             let actual = content_range.range;
 
-                            // Exact match — use body as-is
-                            if actual == range {
-                                body = retry_body;
-                            } else if actual.start <= range.start && actual.end >= range.end
-                            {
-                                // Received range is a superset for requested content,
-                                // skip leading bytes to align to the needed offset.
-                                let skip = (range.start - actual.start) as usize;
-                                let mut skipped = 0;
-                                let mut retry_body = retry_body;
-                                while skipped < skip {
-                                    let frame = retry_body.frame().await
-                                        .ok_or_else(|| Self::err(GetResultError::UnexpectedRange {
-                                            expected: range.clone(), actual: actual.clone(),
-                                        }))?
-                                        .map_err(Self::err)?;
-                                    let Some(bytes) = frame.into_data().ok() else { continue };
-                                    let remaining = skip - skipped;
-                                    if bytes.len() <= remaining {
-                                        skipped += bytes.len();
-                                    } else {
-                                        let keep = bytes.slice(remaining..);
-                                        range.start += keep.len() as u64;
-                                        body = retry_body;
-                                        let etag = Some(etag.clone());
-                                        return Ok(Some((keep, (ctx, body, etag, range))));
-                                    }
-                                }
-                                body = retry_body;
-                            } else {
-                                return Err(Self::err(
-                                    GetResultError::UnexpectedRange {
+                            if actual != range {
+                                return Err(Self::response_err(
+                                    &ctx.location,
+                                    GetResponseError::UnexpectedContentRange {
                                         expected: range,
                                         actual,
                                     },
                                 ));
                             }
+                            body = retry_body;
                         }
-                        (Err(e), _) => return Err(Self::err(e)),
+                        (Err(_), _) if !ctx.retry_ctx.exhausted() => {
+                            return Err(Self::response_err(
+                                &ctx.location,
+                                GetResponseError::StrongValidatorRequired { actual: etag },
+                            ));
+                        }
+                        (Err(_), _) => {
+                            return Err(Self::response_err(
+                                &ctx.location,
+                                GetResponseError::TruncatedBody {
+                                    expected: range.end,
+                                    actual: range.start,
+                                },
+                            ));
+                        }
                     }
                 }
-                Ok(None)
             },
         )
             .boxed()
     }
 
-    fn err<E: std::error::Error + Send + Sync + 'static>(e: E) -> crate::Error {
+    fn generic_err<E: std::error::Error + Send + Sync + 'static>(e: E) -> crate::Error {
         crate::Error::Generic {
             store: T::STORE,
             source: Box::new(e),
+        }
+    }
+
+    fn metadata_err(location: &Path, error: GetMetadataError) -> crate::Error {
+        match error {
+            GetMetadataError::InvalidResponse(source) => Self::response_err(location, source),
+            error => Self::generic_err(error),
+        }
+    }
+
+    fn response_err(location: &Path, source: GetResponseError) -> crate::Error {
+        crate::Error::InvalidGetResponse {
+            path: location.to_string(),
+            source: Box::new(source),
         }
     }
 }
@@ -310,14 +487,22 @@ fn get_range_meta(
     location: &Path,
     range: Option<&GetRange>,
     response: &http::response::Parts,
-) -> Result<(Range<u64>, ObjectMeta), GetResultError> {
+) -> Result<(Range<u64>, ObjectMeta), GetMetadataError> {
+    let range_response = if range.is_some() {
+        if response.status != StatusCode::PARTIAL_CONTENT {
+            return Err(GetResponseError::NonPartialResponse {
+                status: response.status,
+            }
+            .into());
+        }
+        Some(validate_range_response(&response.headers)?)
+    } else {
+        None
+    };
+
     let mut meta = header_meta(location, &response.headers, cfg)?;
     let range = if let Some(expected) = range {
-        if response.status != StatusCode::PARTIAL_CONTENT {
-            return Err(GetResultError::NotPartial);
-        }
-
-        let value = parse_range(&response.headers)?;
+        let value = range_response.expect("range response validated above");
         let actual = value.range;
 
         // Update size to reflect the full size of the object (#5272)
@@ -325,7 +510,7 @@ fn get_range_meta(
 
         let expected = expected.as_range(meta.size)?;
         if actual != expected {
-            return Err(GetResultError::UnexpectedRange { expected, actual });
+            return Err(GetResponseError::UnexpectedContentRange { expected, actual }.into());
         }
 
         actual
@@ -336,19 +521,69 @@ fn get_range_meta(
     Ok((range, meta))
 }
 
+fn validate_range_response(headers: &http::HeaderMap) -> Result<ContentRange, GetResponseError> {
+    validate_identity_encoding(headers)?;
+    let content_range = parse_range(headers)?;
+    let content_length = headers
+        .get(CONTENT_LENGTH)
+        .ok_or(GetResponseError::MissingContentLength)?
+        .to_str()
+        .map_err(|_| GetResponseError::InvalidContentLength { actual: None })?;
+    let declared = content_length
+        .parse()
+        .map_err(|_| GetResponseError::InvalidContentLength {
+            actual: Some(content_length.into()),
+        })?;
+    let actual_length = content_range.range.end - content_range.range.start;
+    if declared != actual_length {
+        return Err(GetResponseError::UnexpectedContentLength {
+            expected: actual_length,
+            actual: declared,
+        });
+    }
+    Ok(content_range)
+}
+
+pub(crate) fn validate_identity_encoding(
+    headers: &http::HeaderMap,
+) -> Result<(), GetResponseError> {
+    let Some(value) = headers.get(CONTENT_ENCODING) else {
+        return Ok(());
+    };
+    let encoding = value
+        .to_str()
+        .map_err(|_| GetResponseError::EncodedRangeResponse { actual: None })?;
+    if !encoding.trim().eq_ignore_ascii_case("identity") {
+        return Err(GetResponseError::EncodedRangeResponse {
+            actual: Some(encoding.into()),
+        });
+    }
+    Ok(())
+}
+
+fn is_strong_etag(etag: &str) -> bool {
+    let bytes = etag.trim().as_bytes();
+    if bytes.len() < 2 || bytes.first() != Some(&b'"') || bytes.last() != Some(&b'"') {
+        return false;
+    }
+
+    bytes[1..bytes.len() - 1]
+        .iter()
+        .all(|byte| *byte == 0x21 || (0x23..=0x7e).contains(byte) || *byte >= 0x80)
+}
+
 /// Extracts the [CONTENT_RANGE] header
-fn parse_range(headers: &http::HeaderMap) -> Result<ContentRange, GetResultError> {
+fn parse_range(headers: &http::HeaderMap) -> Result<ContentRange, GetResponseError> {
     let val = headers
         .get(CONTENT_RANGE)
-        .ok_or(GetResultError::NoContentRange)?;
+        .ok_or(GetResponseError::MissingContentRange)?;
 
     let value = val
         .to_str()
-        .map_err(|source| GetResultError::InvalidContentRange { source })?;
+        .map_err(|_| GetResponseError::MalformedContentRange { actual: None })?;
 
-    ContentRange::from_str(value).ok_or_else(|| {
-        let value = value.into();
-        GetResultError::ParseContentRange { value }
+    ContentRange::from_str(value).ok_or_else(|| GetResponseError::MalformedContentRange {
+        actual: Some(value.into()),
     })
 }
 
@@ -356,7 +591,7 @@ fn parse_range(headers: &http::HeaderMap) -> Result<ContentRange, GetResultError
 fn get_attributes(
     cfg: HeaderConfig,
     headers: &http::HeaderMap,
-) -> Result<Attributes, GetResultError> {
+) -> Result<Attributes, GetMetadataError> {
     macro_rules! parse_attributes {
         ($headers:expr, $(($header:expr, $attr:expr, $map_err:expr)),*) => {{
             let mut attributes = Attributes::new();
@@ -373,21 +608,21 @@ fn get_attributes(
     let mut attributes = parse_attributes!(
         headers,
         (CACHE_CONTROL, Attribute::CacheControl, |source| {
-            GetResultError::InvalidCacheControl { source }
+            GetMetadataError::InvalidCacheControl { source }
         }),
         (
             CONTENT_DISPOSITION,
             Attribute::ContentDisposition,
-            |source| GetResultError::InvalidContentDisposition { source }
+            |source| GetMetadataError::InvalidContentDisposition { source }
         ),
         (CONTENT_ENCODING, Attribute::ContentEncoding, |source| {
-            GetResultError::InvalidContentEncoding { source }
+            GetMetadataError::InvalidContentEncoding { source }
         }),
         (CONTENT_LANGUAGE, Attribute::ContentLanguage, |source| {
-            GetResultError::InvalidContentLanguage { source }
+            GetMetadataError::InvalidContentLanguage { source }
         }),
         (CONTENT_TYPE, Attribute::ContentType, |source| {
-            GetResultError::InvalidContentType { source }
+            GetMetadataError::InvalidContentType { source }
         })
     );
 
@@ -401,7 +636,7 @@ fn get_attributes(
                         val_str.to_string().into(),
                     );
                 } else {
-                    return Err(GetResultError::InvalidMetadata {
+                    return Err(GetMetadataError::InvalidMetadata {
                         key: key.to_string(),
                     });
                 }
@@ -414,7 +649,21 @@ fn get_attributes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use http::header::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn response_error(error: &crate::Error) -> &GetResponseError {
+        match error {
+            crate::Error::InvalidGetResponse { source, .. } => source,
+            error => panic!("expected InvalidGetResponse, got {error:?}"),
+        }
+    }
+
+    fn metadata_response_error(error: &GetMetadataError) -> &GetResponseError {
+        match error {
+            GetMetadataError::InvalidResponse(source) => source,
+            error => panic!("expected invalid response, got {error:?}"),
+        }
+    }
 
     fn make_response(
         object_size: usize,
@@ -449,6 +698,515 @@ mod tests {
         user_defined_metadata_prefix: Some("x-test-meta-"),
     };
 
+    #[derive(Debug)]
+    struct CleanEofClient {
+        requests: AtomicUsize,
+        retry: RetryConfig,
+    }
+
+    #[derive(Debug)]
+    struct NonStrongEofClient {
+        requests: AtomicUsize,
+        retry: RetryConfig,
+        etag: Option<&'static str>,
+    }
+
+    #[derive(Debug)]
+    struct InvalidRetryClient {
+        requests: AtomicUsize,
+        retry: RetryConfig,
+        status: StatusCode,
+        content_range: &'static str,
+        retry_etag: Option<&'static str>,
+        retry_body: &'static [u8],
+    }
+
+    #[derive(Debug)]
+    struct StaticBodyClient {
+        requests: AtomicUsize,
+        retry: RetryConfig,
+        declared_length: u64,
+        body: &'static [u8],
+        etag: Option<&'static str>,
+    }
+
+    #[derive(Debug)]
+    struct ErrorBodyClient {
+        retry: RetryConfig,
+    }
+
+    #[async_trait]
+    impl GetClient for CleanEofClient {
+        const STORE: &'static str = "clean EOF";
+        const HEADER_CONFIG: HeaderConfig = CFG;
+
+        fn retry_config(&self) -> &RetryConfig {
+            &self.retry
+        }
+
+        async fn get_request(
+            &self,
+            _ctx: &mut RetryContext,
+            _path: &Path,
+            options: GetOptions,
+        ) -> Result<HttpResponse> {
+            let request = self.requests.fetch_add(1, Ordering::Relaxed);
+            let response = match request {
+                0 => {
+                    assert!(options.range.is_none());
+                    http::Response::builder()
+                        .header(CONTENT_LENGTH, 10)
+                        .header(http::header::ETAG, "\"abc\"")
+                        .body(HttpResponseBody::from(Bytes::from_static(b"hello")))
+                        .unwrap()
+                }
+                1 => {
+                    assert_eq!(options.range, Some(GetRange::Bounded(5..10)));
+                    assert_eq!(
+                        options
+                            .extensions
+                            .get::<IfRange>()
+                            .map(|value| value.0.as_str()),
+                        Some("\"abc\"")
+                    );
+                    http::Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(CONTENT_LENGTH, 5)
+                        .header(CONTENT_RANGE, "bytes 5-9/10")
+                        .header(http::header::ETAG, "\"abc\"")
+                        .body(HttpResponseBody::from(Bytes::from_static(b"world")))
+                        .unwrap()
+                }
+                _ => panic!("unexpected clean-EOF retry request {request}"),
+            };
+            Ok(response)
+        }
+    }
+
+    #[async_trait]
+    impl GetClient for NonStrongEofClient {
+        const STORE: &'static str = "non-strong EOF";
+        const HEADER_CONFIG: HeaderConfig = CFG;
+
+        fn retry_config(&self) -> &RetryConfig {
+            &self.retry
+        }
+
+        async fn get_request(
+            &self,
+            _ctx: &mut RetryContext,
+            _path: &Path,
+            options: GetOptions,
+        ) -> Result<HttpResponse> {
+            let request = self.requests.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(
+                request, 0,
+                "a truncated body without a strong ETag must not be retried"
+            );
+            assert!(options.range.is_none());
+
+            let mut response = http::Response::builder().header(CONTENT_LENGTH, 10);
+            if let Some(etag) = self.etag {
+                response = response.header(http::header::ETAG, etag);
+            }
+            Ok(response
+                .body(HttpResponseBody::from(Bytes::from_static(b"hello")))
+                .unwrap())
+        }
+    }
+
+    #[async_trait]
+    impl GetClient for InvalidRetryClient {
+        const STORE: &'static str = "invalid retry";
+        const HEADER_CONFIG: HeaderConfig = CFG;
+
+        fn retry_config(&self) -> &RetryConfig {
+            &self.retry
+        }
+
+        async fn get_request(
+            &self,
+            _ctx: &mut RetryContext,
+            _path: &Path,
+            options: GetOptions,
+        ) -> Result<HttpResponse> {
+            let request = self.requests.fetch_add(1, Ordering::Relaxed);
+            let response = match request {
+                0 => {
+                    assert!(options.range.is_none());
+                    http::Response::builder()
+                        .header(CONTENT_LENGTH, 10)
+                        .header(http::header::ETAG, "\"abc\"")
+                        .body(HttpResponseBody::from(Bytes::from_static(b"hello")))
+                        .unwrap()
+                }
+                1 => {
+                    assert_eq!(options.range, Some(GetRange::Bounded(5..10)));
+                    assert_eq!(
+                        options
+                            .extensions
+                            .get::<IfRange>()
+                            .map(|value| value.0.as_str()),
+                        Some("\"abc\"")
+                    );
+                    let mut response = http::Response::builder()
+                        .status(self.status)
+                        .header(CONTENT_LENGTH, self.retry_body.len())
+                        .header(CONTENT_RANGE, self.content_range);
+                    if let Some(etag) = self.retry_etag {
+                        response = response.header(http::header::ETAG, etag);
+                    }
+                    response
+                        .body(HttpResponseBody::from(Bytes::from_static(self.retry_body)))
+                        .unwrap()
+                }
+                _ => panic!("unexpected invalid retry request {request}"),
+            };
+            Ok(response)
+        }
+    }
+
+    #[async_trait]
+    impl GetClient for StaticBodyClient {
+        const STORE: &'static str = "static body";
+        const HEADER_CONFIG: HeaderConfig = CFG;
+
+        fn retry_config(&self) -> &RetryConfig {
+            &self.retry
+        }
+
+        async fn get_request(
+            &self,
+            _ctx: &mut RetryContext,
+            _path: &Path,
+            options: GetOptions,
+        ) -> Result<HttpResponse> {
+            assert_eq!(self.requests.fetch_add(1, Ordering::Relaxed), 0);
+            assert!(options.range.is_none());
+            let mut response =
+                http::Response::builder().header(CONTENT_LENGTH, self.declared_length);
+            if let Some(etag) = self.etag {
+                response = response.header(http::header::ETAG, etag);
+            }
+            Ok(response
+                .body(HttpResponseBody::from(Bytes::from_static(self.body)))
+                .unwrap())
+        }
+    }
+
+    #[async_trait]
+    impl GetClient for ErrorBodyClient {
+        const STORE: &'static str = "error body";
+        const HEADER_CONFIG: HeaderConfig = CFG;
+
+        fn retry_config(&self) -> &RetryConfig {
+            &self.retry
+        }
+
+        async fn get_request(
+            &self,
+            _ctx: &mut RetryContext,
+            _path: &Path,
+            options: GetOptions,
+        ) -> Result<HttpResponse> {
+            assert!(options.range.is_none());
+            let error = HttpError::new(
+                HttpErrorKind::Interrupted,
+                std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated"),
+            );
+            let stream = futures_util::stream::iter([Err(error)]);
+            let body = http_body_util::StreamBody::new(stream);
+            Ok(http::Response::builder()
+                .header(CONTENT_LENGTH, 10)
+                .header(http::header::ETAG, "\"abc\"")
+                .body(HttpResponseBody::new(body))
+                .unwrap())
+        }
+    }
+
+    #[tokio::test]
+    async fn retries_a_clean_eof_before_the_declared_body_length() {
+        let client = Arc::new(CleanEofClient {
+            requests: AtomicUsize::new(0),
+            retry: RetryConfig {
+                max_retries: 3,
+                ..Default::default()
+            },
+        });
+
+        let result = client
+            .get_opts(&Path::from("test"), GetOptions::default())
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+
+        assert_eq!(result.as_ref(), b"helloworld");
+        assert_eq!(client.requests.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn truncated_body_is_not_retried_without_a_valid_strong_etag() {
+        for etag in [
+            None,
+            Some("W/\"abc\""),
+            Some("abc"),
+            Some("\"abc\",\"other\""),
+        ] {
+            let client = Arc::new(NonStrongEofClient {
+                requests: AtomicUsize::new(0),
+                retry: RetryConfig {
+                    max_retries: 3,
+                    ..Default::default()
+                },
+                etag,
+            });
+
+            let error = client
+                .get_opts(&Path::from("test"), GetOptions::default())
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap_err();
+
+            assert!(
+                matches!(
+                    response_error(&error),
+                    GetResponseError::StrongValidatorRequired { actual }
+                        if actual.as_deref() == etag
+                ),
+                "unexpected error for ETag {etag:?}: {error:?}"
+            );
+            assert_eq!(client.requests.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    async fn invalid_retry_stream(
+        status: StatusCode,
+        content_range: &'static str,
+        retry_body: &'static [u8],
+    ) -> BoxStream<'static, Result<Bytes>> {
+        Arc::new(InvalidRetryClient {
+            requests: AtomicUsize::new(0),
+            retry: RetryConfig {
+                max_retries: 3,
+                ..Default::default()
+            },
+            status,
+            content_range,
+            retry_etag: Some("\"abc\""),
+            retry_body,
+        })
+        .get_opts(&Path::from("test"), GetOptions::default())
+        .await
+        .unwrap()
+        .into_stream()
+    }
+
+    #[tokio::test]
+    async fn resumed_response_requires_the_same_strong_validator() {
+        for retry_etag in [None, Some("W/\"abc\""), Some("\"changed\"")] {
+            let client = Arc::new(InvalidRetryClient {
+                requests: AtomicUsize::new(0),
+                retry: RetryConfig {
+                    max_retries: 3,
+                    ..Default::default()
+                },
+                status: StatusCode::PARTIAL_CONTENT,
+                content_range: "bytes 5-9/10",
+                retry_etag,
+                retry_body: b"world",
+            });
+            let mut stream = client
+                .get_opts(&Path::from("test"), GetOptions::default())
+                .await
+                .unwrap()
+                .into_stream();
+
+            assert_eq!(stream.next().await.unwrap().unwrap().as_ref(), b"hello");
+            let error = stream.next().await.unwrap().unwrap_err();
+            assert!(matches!(
+                response_error(&error),
+                GetResponseError::ChangedValidator { expected, actual }
+                    if expected == "\"abc\"" && actual.as_deref() == retry_etag
+            ));
+            assert_eq!(client.requests.load(Ordering::Relaxed), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_overlong_body_without_yielding_its_frame() {
+        let client = Arc::new(StaticBodyClient {
+            requests: AtomicUsize::new(0),
+            retry: RetryConfig {
+                max_retries: 0,
+                ..Default::default()
+            },
+            declared_length: 4,
+            body: b"hello",
+            etag: Some("\"abc\""),
+        });
+        let mut stream = client
+            .get_opts(&Path::from("test"), GetOptions::default())
+            .await
+            .unwrap()
+            .into_stream();
+
+        let error = stream.next().await.unwrap().unwrap_err();
+        assert!(matches!(
+            response_error(&error),
+            GetResponseError::BodyTooLong {
+                expected: 4,
+                actual: 5
+            }
+        ));
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn reports_clean_truncation_after_retry_budget_is_exhausted() {
+        let client = Arc::new(StaticBodyClient {
+            requests: AtomicUsize::new(0),
+            retry: RetryConfig {
+                max_retries: 0,
+                ..Default::default()
+            },
+            declared_length: 10,
+            body: b"hello",
+            etag: Some("\"abc\""),
+        });
+        let error = client
+            .get_opts(&Path::from("test"), GetOptions::default())
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            response_error(&error),
+            GetResponseError::TruncatedBody {
+                expected: 10,
+                actual: 5
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn reports_body_error_as_truncation_after_retry_budget_is_exhausted() {
+        let client = Arc::new(ErrorBodyClient {
+            retry: RetryConfig {
+                max_retries: 0,
+                ..Default::default()
+            },
+        });
+        let error = client
+            .get_opts(&Path::from("test"), GetOptions::default())
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            response_error(&error),
+            GetResponseError::TruncatedBody {
+                expected: 10,
+                actual: 0
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn retry_rejects_non_partial_response_before_resumed_bytes() {
+        let mut stream = invalid_retry_stream(StatusCode::OK, "bytes 5-9/10", b"world").await;
+
+        assert_eq!(stream.next().await.unwrap().unwrap().as_ref(), b"hello");
+        let error = stream.next().await.unwrap().unwrap_err();
+        assert!(
+            matches!(
+                response_error(&error),
+                GetResponseError::NonPartialResponse {
+                    status: StatusCode::OK
+                }
+            ),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_rejects_changed_representation_size_before_resumed_bytes() {
+        let mut stream =
+            invalid_retry_stream(StatusCode::PARTIAL_CONTENT, "bytes 5-9/20", b"world").await;
+
+        assert_eq!(stream.next().await.unwrap().unwrap().as_ref(), b"hello");
+        let error = stream.next().await.unwrap().unwrap_err();
+        assert!(
+            matches!(
+                response_error(&error),
+                GetResponseError::ChangedObjectSize {
+                    expected: 10,
+                    actual: 20
+                }
+            ),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_rejects_enclosing_range_before_resumed_bytes() {
+        let mut stream =
+            invalid_retry_stream(StatusCode::PARTIAL_CONTENT, "bytes 4-9/10", b"xworld").await;
+
+        assert_eq!(stream.next().await.unwrap().unwrap().as_ref(), b"hello");
+        let error = stream.next().await.unwrap().unwrap_err();
+        assert!(
+            matches!(
+                response_error(&error),
+                GetResponseError::UnexpectedContentRange { expected, actual }
+                    if expected == &(5..10) && actual == &(4..10)
+            ),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_rejects_partial_prefix_or_suffix_before_resumed_bytes() {
+        for (content_range, retry_body, expected) in [
+            ("bytes 5-7/10", b"wor".as_slice(), 5..8),
+            ("bytes 7-9/10", b"rld".as_slice(), 7..10),
+        ] {
+            let mut stream =
+                invalid_retry_stream(StatusCode::PARTIAL_CONTENT, content_range, retry_body).await;
+
+            assert_eq!(stream.next().await.unwrap().unwrap().as_ref(), b"hello");
+            let error = stream.next().await.unwrap().unwrap_err();
+            assert!(
+                matches!(
+                    response_error(&error),
+                    GetResponseError::UnexpectedContentRange {
+                        expected: requested,
+                        actual
+                    } if requested == &(5..10) && actual == &expected
+                ),
+                "unexpected error for {content_range}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn strong_etag_validation_follows_entity_tag_grammar() {
+        assert!(is_strong_etag("\"\""));
+        assert!(is_strong_etag("\"abc\""));
+        assert!(!is_strong_etag("W/\"abc\""));
+        assert!(!is_strong_etag("abc"));
+        assert!(!is_strong_etag("\"abc"));
+        assert!(!is_strong_etag("\"abc\",\"other\""));
+        assert!(!is_strong_etag("\"abc def\""));
+    }
+
     #[tokio::test]
     async fn test_get_range_meta() {
         let path = Path::from("test");
@@ -460,51 +1218,162 @@ mod tests {
 
         let get_range = GetRange::from(2..3);
 
-        let resp = make_response(12, StatusCode::PARTIAL_CONTENT, Some("bytes 2-2/12"), None);
+        let resp = make_response(1, StatusCode::PARTIAL_CONTENT, Some("bytes 2-2/12"), None);
         let (range, meta) = get_range_meta(CFG, &path, Some(&get_range), &resp).unwrap();
         assert_eq!(meta.size, 12);
         assert_eq!(range, 2..3);
 
         let resp = make_response(12, StatusCode::OK, None, None);
         let err = get_range_meta(CFG, &path, Some(&get_range), &resp).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "Received non-partial response when range requested"
-        );
+        assert!(matches!(
+            metadata_response_error(&err),
+            GetResponseError::NonPartialResponse {
+                status: StatusCode::OK
+            }
+        ));
 
-        let resp = make_response(12, StatusCode::PARTIAL_CONTENT, Some("bytes 2-3/12"), None);
+        let resp = make_response(2, StatusCode::PARTIAL_CONTENT, Some("bytes 2-3/12"), None);
         let err = get_range_meta(CFG, &path, Some(&get_range), &resp).unwrap_err();
-        assert_eq!(err.to_string(), "Requested 2..3, got 2..4");
+        assert!(matches!(
+            metadata_response_error(&err),
+            GetResponseError::UnexpectedContentRange { expected, actual }
+                if expected == &(2..3) && actual == &(2..4)
+        ));
 
         let resp = make_response(12, StatusCode::PARTIAL_CONTENT, Some("bytes 2-2/*"), None);
         let err = get_range_meta(CFG, &path, Some(&get_range), &resp).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "Failed to parse value for CONTENT_RANGE header: \"bytes 2-2/*\""
-        );
+        assert!(matches!(
+            metadata_response_error(&err),
+            GetResponseError::MalformedContentRange { actual }
+                if actual.as_deref() == Some("bytes 2-2/*")
+        ));
 
         let resp = make_response(12, StatusCode::PARTIAL_CONTENT, None, None);
         let err = get_range_meta(CFG, &path, Some(&get_range), &resp).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "Content-Range header not present in partial response"
-        );
+        assert!(matches!(
+            metadata_response_error(&err),
+            GetResponseError::MissingContentRange
+        ));
 
-        let resp = make_response(2, StatusCode::PARTIAL_CONTENT, Some("bytes 2-3/2"), None);
+        let resp = make_response(2, StatusCode::PARTIAL_CONTENT, Some("bytes 0-1/2"), None);
         let err = get_range_meta(CFG, &path, Some(&get_range), &resp).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "Wanted range starting at 2, but object was only 2 bytes long"
-        );
+        assert!(matches!(err, GetMetadataError::InvalidRangeRequest { .. }));
 
-        let resp = make_response(6, StatusCode::PARTIAL_CONTENT, Some("bytes 2-5/6"), None);
+        let resp = make_response(4, StatusCode::PARTIAL_CONTENT, Some("bytes 2-5/6"), None);
         let (range, meta) = get_range_meta(CFG, &path, Some(&GetRange::Suffix(4)), &resp).unwrap();
         assert_eq!(meta.size, 6);
         assert_eq!(range, 2..6);
 
-        let resp = make_response(6, StatusCode::PARTIAL_CONTENT, Some("bytes 2-3/6"), None);
+        let resp = make_response(2, StatusCode::PARTIAL_CONTENT, Some("bytes 2-3/6"), None);
         let err = get_range_meta(CFG, &path, Some(&GetRange::Suffix(4)), &resp).unwrap_err();
-        assert_eq!(err.to_string(), "Requested 2..6, got 2..4");
+        assert!(matches!(
+            metadata_response_error(&err),
+            GetResponseError::UnexpectedContentRange { expected, actual }
+                if expected == &(2..6) && actual == &(2..4)
+        ));
+    }
+
+    #[test]
+    fn test_get_range_meta_rejects_encoded_body() {
+        let path = Path::from("test");
+        let get_range = GetRange::from(2..5);
+        let resp = make_response(
+            3,
+            StatusCode::PARTIAL_CONTENT,
+            Some("bytes 2-4/12"),
+            Some(vec![("content-encoding", "gzip")]),
+        );
+
+        let err = get_range_meta(CFG, &path, Some(&get_range), &resp).unwrap_err();
+        assert!(matches!(
+            metadata_response_error(&err),
+            GetResponseError::EncodedRangeResponse { actual }
+                if actual.as_deref() == Some("gzip")
+        ));
+    }
+
+    #[test]
+    fn test_get_range_meta_rejects_invalid_lengths() {
+        let path = Path::from("test");
+        let get_range = GetRange::from(2..5);
+        let resp = make_response(2, StatusCode::PARTIAL_CONTENT, Some("bytes 2-4/12"), None);
+
+        let err = get_range_meta(CFG, &path, Some(&get_range), &resp).unwrap_err();
+        assert!(matches!(
+            metadata_response_error(&err),
+            GetResponseError::UnexpectedContentLength {
+                expected: 3,
+                actual: 2
+            }
+        ));
+
+        assert!(ContentRange::from_str("bytes 4-2/12").is_none());
+        assert!(ContentRange::from_str("bytes 2-12/12").is_none());
+        assert!(
+            ContentRange::from_str("bytes 2-18446744073709551615/18446744073709551615").is_none()
+        );
+    }
+
+    #[test]
+    fn range_response_header_failures_are_typed() {
+        let path = Path::from("test");
+        let requested = GetRange::from(2..5);
+
+        let missing_length = http::Response::builder()
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(CONTENT_RANGE, "bytes 2-4/12")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        let error = get_range_meta(CFG, &path, Some(&requested), &missing_length).unwrap_err();
+        assert!(matches!(
+            metadata_response_error(&error),
+            GetResponseError::MissingContentLength
+        ));
+
+        let invalid_length = http::Response::builder()
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(CONTENT_RANGE, "bytes 2-4/12")
+            .header(CONTENT_LENGTH, "three")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        let error = get_range_meta(CFG, &path, Some(&requested), &invalid_length).unwrap_err();
+        assert!(matches!(
+            metadata_response_error(&error),
+            GetResponseError::InvalidContentLength { actual }
+                if actual.as_deref() == Some("three")
+        ));
+
+        for malformed in ["items 2-4/12", "bytes 2-4/*", "bytes 5-4/12"] {
+            let response = make_response(3, StatusCode::PARTIAL_CONTENT, Some(malformed), None);
+            let error = get_range_meta(CFG, &path, Some(&requested), &response).unwrap_err();
+            assert!(matches!(
+                metadata_response_error(&error),
+                GetResponseError::MalformedContentRange { actual }
+                    if actual.as_deref() == Some(malformed)
+            ));
+        }
+
+        for actual in [0..3, 1..4, 3..6, 2..6] {
+            let header = format!("bytes {}-{}/12", actual.start, actual.end - 1);
+            let response = make_response(
+                usize::try_from(actual.end - actual.start).unwrap(),
+                StatusCode::PARTIAL_CONTENT,
+                Some(&header),
+                None,
+            );
+            let error = get_range_meta(CFG, &path, Some(&requested), &response).unwrap_err();
+            assert!(matches!(
+                metadata_response_error(&error),
+                GetResponseError::UnexpectedContentRange {
+                    expected,
+                    actual: response_range
+                } if expected == &(2..5) && response_range == &actual
+            ));
+        }
     }
 
     #[test]
@@ -526,13 +1395,13 @@ mod tests {
 #[cfg(all(test, feature = "http-base", not(target_arch = "wasm32")))]
 mod http_tests {
     use crate::client::mock_server::MockServer;
-    use crate::client::{HttpError, HttpErrorKind, HttpResponseBody};
+    use crate::client::{GetResponseError, HttpError, HttpErrorKind, HttpResponseBody};
     use crate::http::HttpBuilder;
     use crate::path::Path;
     use crate::{ClientOptions, ObjectStoreExt, RetryConfig};
     use bytes::Bytes;
     use futures_util::FutureExt;
-    use http::header::{CONNECTION, CONTENT_LENGTH, CONTENT_RANGE, ETAG, RANGE};
+    use http::header::{CONNECTION, CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_RANGE, RANGE};
     use http::{Response, StatusCode};
     use hyper::body::Frame;
     use std::pin::Pin;
@@ -643,7 +1512,7 @@ mod http_tests {
             mock.push(
                 Response::builder()
                     .header(CONTENT_LENGTH, 12)
-                    .header(ETAG, "123")
+                    .header(ETAG, "\"123\"")
                     // connection: close disables keep alive
                     .header(CONNECTION, "close")
                     .body("Hello".to_string())
@@ -659,7 +1528,7 @@ mod http_tests {
                 Response::builder()
                     .status(StatusCode::PARTIAL_CONTENT)
                     .header(CONTENT_LENGTH, 7)
-                    .header(ETAG, "123")
+                    .header(ETAG, "\"123\"")
                     .header(CONTENT_RANGE, "bytes 5-11/12")
                     .body(" World!".to_string())
                     .unwrap()
@@ -674,7 +1543,7 @@ mod http_tests {
                     .status(StatusCode::PARTIAL_CONTENT)
                     .header(CONTENT_LENGTH, 5)
                     .header(CONNECTION, "close")
-                    .header(ETAG, "123")
+                    .header(ETAG, "\"123\"")
                     .header(CONTENT_RANGE, "bytes 6-10/12")
                     .body("Wo".to_string())
                     .unwrap(),
@@ -689,7 +1558,7 @@ mod http_tests {
                 Response::builder()
                     .status(StatusCode::PARTIAL_CONTENT)
                     .header(CONTENT_LENGTH, 3)
-                    .header(ETAG, "123")
+                    .header(ETAG, "\"123\"")
                     .header(CONTENT_RANGE, "bytes 8-10/12")
                     .body("rld".to_string())
                     .unwrap()
@@ -703,7 +1572,7 @@ mod http_tests {
         mock.push(
             Response::builder()
                 .header(CONTENT_LENGTH, 10)
-                .header(ETAG, "123")
+                .header(ETAG, "\"123\"")
                 .body(Chunked::new(vec![
                     Ok(Bytes::from_static(b"banana")),
                     Err(()),
@@ -716,24 +1585,25 @@ mod http_tests {
                 req.headers().get(RANGE).unwrap().to_str().unwrap(),
                 "bytes=6-9"
             );
+            assert_eq!(req.headers().get(IF_RANGE).unwrap(), "\"123\"");
 
             Response::builder()
                 .status(StatusCode::PARTIAL_CONTENT)
-                .header(CONTENT_LENGTH, 3)
-                .header(ETAG, "123")
+                .header(CONTENT_LENGTH, 4)
+                .header(ETAG, "\"123\"")
                 .header(CONTENT_RANGE, "bytes 6-9/10")
-                .body("123".to_string())
+                .body("1234".to_string())
                 .unwrap()
         });
 
         let ret = store.get(&path).await.unwrap().bytes().await.unwrap();
-        assert_eq!(ret.as_ref(), b"banana123");
+        assert_eq!(ret.as_ref(), b"banana1234");
 
         // Should retry multiple times
         mock.push(
             Response::builder()
                 .header(CONTENT_LENGTH, 20)
-                .header(ETAG, "foo")
+                .header(ETAG, "\"foo\"")
                 .body(Chunked::new(vec![
                     Ok(Bytes::from_static(b"hello")),
                     Err(()),
@@ -746,11 +1616,12 @@ mod http_tests {
                 req.headers().get(RANGE).unwrap().to_str().unwrap(),
                 "bytes=5-19"
             );
+            assert_eq!(req.headers().get(IF_RANGE).unwrap(), "\"foo\"");
 
             Response::builder()
                 .status(StatusCode::PARTIAL_CONTENT)
                 .header(CONTENT_LENGTH, 15)
-                .header(ETAG, "foo")
+                .header(ETAG, "\"foo\"")
                 .header(CONTENT_RANGE, "bytes 5-19/20")
                 .body(Chunked::new(vec![Ok(Bytes::from_static(b"baz")), Err(())]))
                 .unwrap()
@@ -761,6 +1632,7 @@ mod http_tests {
                 req.headers().get(RANGE).unwrap().to_str().unwrap(),
                 "bytes=8-19"
             );
+            assert_eq!(req.headers().get(IF_RANGE).unwrap(), "\"foo\"");
             Response::builder()
                 .status(StatusCode::BAD_GATEWAY)
                 .body("ignored".to_string())
@@ -772,11 +1644,12 @@ mod http_tests {
                 req.headers().get(RANGE).unwrap().to_str().unwrap(),
                 "bytes=8-19"
             );
+            assert_eq!(req.headers().get(IF_RANGE).unwrap(), "\"foo\"");
 
             Response::builder()
                 .status(StatusCode::PARTIAL_CONTENT)
                 .header(CONTENT_LENGTH, 12)
-                .header(ETAG, "foo")
+                .header(ETAG, "\"foo\"")
                 .header(CONTENT_RANGE, "bytes 8-19/20")
                 .body("123456789012".to_string())
                 .unwrap()
@@ -789,7 +1662,7 @@ mod http_tests {
         mock.push(
             Response::builder()
                 .header(CONTENT_LENGTH, 12)
-                .header(ETAG, "foo")
+                .header(ETAG, "\"foo\"")
                 .body(Chunked::new(vec![Ok(Bytes::from_static(b"test")), Err(())]))
                 .unwrap(),
         );
@@ -799,26 +1672,30 @@ mod http_tests {
                 req.headers().get(RANGE).unwrap().to_str().unwrap(),
                 "bytes=4-11"
             );
+            assert_eq!(req.headers().get(IF_RANGE).unwrap(), "\"foo\"");
 
             Response::builder()
                 .status(StatusCode::PARTIAL_CONTENT)
                 .header(CONTENT_LENGTH, 7)
-                .header(ETAG, "baz")
+                .header(ETAG, "\"baz\"")
                 .header(CONTENT_RANGE, "bytes 4-11/12")
                 .body("1234567".to_string())
                 .unwrap()
         });
 
         let err = store.get(&path).await.unwrap().bytes().await.unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "Generic HTTP error: HTTP error: request or response body error"
-        );
+        assert!(matches!(
+            err,
+            crate::Error::InvalidGetResponse { source, .. }
+                if matches!(
+                    source.as_ref(),
+                    GetResponseError::ChangedValidator { expected, actual }
+                        if expected == "\"foo\"" && actual.as_deref() == Some("\"baz\"")
+                )
+        ));
     }
-
-    #[cfg(feature = "reqwest")]
     #[tokio::test]
-    async fn test_retry_validate_content_range() {
+    async fn test_retry_validates_content_range_and_sends_if_range() {
         let mock = MockServer::new().await;
         let retry = RetryConfig {
             backoff: Default::default(),
@@ -833,13 +1710,12 @@ mod http_tests {
             .with_url(mock.url())
             .build()
             .unwrap();
-
         let path = Path::from("test");
 
         mock.push(
             Response::builder()
                 .header(CONTENT_LENGTH, 10)
-                .header(ETAG, "abc")
+                .header(ETAG, "\"abc\"")
                 .body(Chunked::new(vec![
                     Ok(Bytes::from_static(b"hello")),
                     Err(()),
@@ -848,25 +1724,19 @@ mod http_tests {
         );
 
         mock.push_fn(|req| {
-            assert_eq!(
-                req.headers().get(RANGE).unwrap().to_str().unwrap(),
-                "bytes=5-9"
-            );
+            assert_eq!(req.headers().get(RANGE).unwrap(), "bytes=5-9");
+            assert_eq!(req.headers().get(IF_RANGE).unwrap(), "\"abc\"");
 
             Response::builder()
                 .status(StatusCode::PARTIAL_CONTENT)
-                .header(CONTENT_LENGTH, 10)
-                .header(ETAG, "abc")
-                .header(CONTENT_RANGE, "bytes 0-9/10")
-                .body("helloworld".to_string())
+                .header(CONTENT_LENGTH, 5)
+                .header(ETAG, "\"abc\"")
+                .header(CONTENT_RANGE, "bytes 5-9/10")
+                .body("world".to_string())
                 .unwrap()
         });
 
         let result = store.get(&path).await.unwrap().bytes().await.unwrap();
-        assert_eq!(
-            result.as_ref(),
-            b"helloworld",
-            "expected correct 10-byte content"
-        );
+        assert_eq!(result.as_ref(), b"helloworld");
     }
 }

@@ -2253,6 +2253,16 @@ pub enum Error {
         source: path::Error,
     },
 
+    /// An HTTP GET response violated the exact range or validator contract.
+    #[cfg(any(feature = "cloud-base", feature = "http-base"))]
+    #[error("Invalid GET response for path {path}: {source}")]
+    InvalidGetResponse {
+        /// The path being read.
+        path: String,
+        /// The transport-independent response classification.
+        source: Box<client::GetResponseError>,
+    },
+
     /// Error when `tokio::spawn` failed
     #[cfg(all(
         feature = "tokio",
