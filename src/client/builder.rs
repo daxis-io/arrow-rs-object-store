@@ -32,11 +32,16 @@ pub(crate) enum RequestBuilderError {
     #[error("Invalid Header Name")]
     InvalidHeaderName(#[from] InvalidHeaderName),
 
-    #[cfg(any(feature = "aws", feature = "gcp", feature = "azure"))]
+    #[cfg(feature = "gcp-base")]
     #[error("JSON serialization error")]
     SerdeJson(#[from] serde_json::Error),
 
-    #[cfg(any(test, feature = "aws", feature = "gcp", feature = "azure"))]
+    #[cfg(any(
+        test,
+        feature = "aws-base",
+        feature = "gcp-base",
+        feature = "azure-base"
+    ))]
     #[error("URL serialization error")]
     SerdeUrl(#[from] serde_urlencoded::ser::Error),
 }

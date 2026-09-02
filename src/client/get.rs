@@ -363,6 +363,9 @@ impl<T: GetClient> GetContext<T> {
                             }
                             Err(_) => continue, // Isn't data frame
                         },
+                        (Err(e), _) if range.start == range.end => {
+                            return Err(Self::generic_err(e));
+                        }
                         // Retry all response body errors
                         (Err(e), Some(etag))
                             if is_strong_etag(etag) && !ctx.retry_ctx.exhausted() =>
@@ -735,6 +738,12 @@ mod tests {
         retry: RetryConfig,
     }
 
+    #[derive(Debug)]
+    struct ExactThenErrorClient {
+        requests: AtomicUsize,
+        retry: RetryConfig,
+    }
+
     #[async_trait]
     impl GetClient for CleanEofClient {
         const STORE: &'static str = "clean EOF";
@@ -918,6 +927,45 @@ mod tests {
             let body = http_body_util::StreamBody::new(stream);
             Ok(http::Response::builder()
                 .header(CONTENT_LENGTH, 10)
+                .header(http::header::ETAG, "\"abc\"")
+                .body(HttpResponseBody::new(body))
+                .unwrap())
+        }
+    }
+
+    #[async_trait]
+    impl GetClient for ExactThenErrorClient {
+        const STORE: &'static str = "exact then error";
+        const HEADER_CONFIG: HeaderConfig = CFG;
+
+        fn retry_config(&self) -> &RetryConfig {
+            &self.retry
+        }
+
+        async fn get_request(
+            &self,
+            _ctx: &mut RetryContext,
+            _path: &Path,
+            options: GetOptions,
+        ) -> Result<HttpResponse> {
+            assert_eq!(
+                self.requests.fetch_add(1, Ordering::Relaxed),
+                0,
+                "a body error after the declared end must not be retried"
+            );
+            assert!(options.range.is_none());
+
+            let error = HttpError::new(
+                HttpErrorKind::Interrupted,
+                std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "stream failed after end"),
+            );
+            let stream = futures_util::stream::iter([
+                Ok(http_body::Frame::data(Bytes::from_static(b"hello"))),
+                Err(error),
+            ]);
+            let body = http_body_util::StreamBody::new(stream);
+            Ok(http::Response::builder()
+                .header(CONTENT_LENGTH, 5)
                 .header(http::header::ETAG, "\"abc\"")
                 .body(HttpResponseBody::new(body))
                 .unwrap())
@@ -1117,6 +1165,34 @@ mod tests {
                 actual: 0
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn body_error_after_declared_end_does_not_request_an_empty_range() {
+        let client = Arc::new(ExactThenErrorClient {
+            requests: AtomicUsize::new(0),
+            retry: RetryConfig {
+                max_retries: 3,
+                ..Default::default()
+            },
+        });
+        let mut stream = client
+            .get_opts(&Path::from("test"), GetOptions::default())
+            .await
+            .unwrap()
+            .into_stream();
+
+        assert_eq!(stream.next().await.unwrap().unwrap().as_ref(), b"hello");
+        let error = stream.next().await.unwrap().unwrap_err();
+        assert!(matches!(
+            error,
+            crate::Error::Generic {
+                store: "exact then error",
+                ..
+            }
+        ));
+        assert_eq!(client.requests.load(Ordering::Relaxed), 1);
+        assert!(stream.next().await.is_none());
     }
 
     #[tokio::test]
