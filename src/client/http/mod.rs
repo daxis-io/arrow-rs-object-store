@@ -23,5 +23,15 @@ pub use body::*;
 mod connection;
 pub use connection::*;
 
+#[cfg(all(
+    feature = "reqwest",
+    feature = "tokio",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
 mod spawn;
+#[cfg(all(
+    feature = "reqwest",
+    feature = "tokio",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
 pub use spawn::*;

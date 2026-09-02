@@ -16,17 +16,68 @@
 // under the License.
 
 use crate::ClientOptions;
-#[cfg(feature = "reqwest")]
+#[cfg(all(
+    feature = "reqwest",
+    any(
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        feature = "web"
+    )
+))]
 use crate::client::HttpResponseBody;
 use crate::client::builder::{HttpRequestBuilder, RequestBuilderError};
 use crate::client::{HttpRequest, HttpResponse};
 use async_trait::async_trait;
+#[cfg(all(
+    feature = "reqwest",
+    feature = "web",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
+use bytes::Bytes;
+#[cfg(any(
+    test,
+    all(
+        feature = "reqwest",
+        feature = "web",
+        target_arch = "wasm32",
+        target_os = "unknown"
+    )
+))]
+use futures_util::future::AbortHandle;
 use http::{Method, Uri};
-#[cfg(feature = "reqwest")]
+#[cfg(all(
+    feature = "reqwest",
+    feature = "web",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
+use http_body::{Body, SizeHint};
+#[cfg(all(
+    feature = "reqwest",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
 use http_body_util::BodyExt;
 use std::error::Error;
+#[cfg(all(
+    feature = "reqwest",
+    feature = "web",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
+use std::pin::Pin;
 use std::sync::Arc;
-#[cfg(all(feature = "reqwest", not(target_arch = "wasm32")))]
+#[cfg(all(
+    feature = "reqwest",
+    feature = "web",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
+use std::task::{Context, Poll};
+#[cfg(all(
+    feature = "reqwest",
+    feature = "tokio",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
 use tokio::runtime::Handle;
 
 /// An HTTP protocol error
@@ -42,6 +93,96 @@ pub struct HttpError {
     #[source]
     source: Box<dyn Error + Send + Sync>,
 }
+
+#[cfg(all(
+    feature = "reqwest",
+    feature = "web",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
+#[derive(Debug, thiserror::Error)]
+#[error("browser Fetch failed: {source}")]
+struct BrowserFetchError {
+    source: reqwest::Error,
+}
+
+#[derive(Debug)]
+#[cfg(any(
+    test,
+    all(
+        feature = "reqwest",
+        feature = "web",
+        target_arch = "wasm32",
+        target_os = "unknown"
+    )
+))]
+struct AbortOnDrop(AbortHandle);
+
+#[cfg(any(
+    test,
+    all(
+        feature = "reqwest",
+        feature = "web",
+        target_arch = "wasm32",
+        target_os = "unknown"
+    )
+))]
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[derive(Debug)]
+#[cfg(all(
+    feature = "reqwest",
+    feature = "web",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
+struct AbortOnDropBody<B> {
+    body: B,
+    _abort: AbortOnDrop,
+}
+
+#[cfg(all(
+    feature = "reqwest",
+    feature = "web",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
+impl<B> Body for AbortOnDropBody<B>
+where
+    B: Body<Data = Bytes, Error = HttpError> + Unpin,
+{
+    type Data = Bytes;
+    type Error = HttpError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.get_mut().body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[cfg(all(
+    feature = "reqwest",
+    feature = "web",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
+#[error("browser Fetch bridge closed before response headers arrived")]
+struct BrowserBridgeClosed;
 
 /// Identifies the kind of [`HttpError`]
 ///
@@ -73,6 +214,10 @@ pub enum HttpErrorKind {
     ///
     /// Will not be automatically retried
     Unknown,
+    /// The browser Fetch API rejected the request without exposing a specific cause
+    ///
+    /// Will not be automatically retried
+    OpaqueTransport,
 }
 
 impl HttpError {
@@ -92,57 +237,83 @@ impl HttpError {
 
     #[cfg(feature = "reqwest")]
     pub(crate) fn reqwest(e: reqwest::Error) -> Self {
-        #[cfg(not(target_arch = "wasm32"))]
-        let is_connect = || e.is_connect();
-        #[cfg(target_arch = "wasm32")]
-        let is_connect = || false;
-
-        let mut kind = if e.is_timeout() {
-            HttpErrorKind::Timeout
-        } else if is_connect() {
-            HttpErrorKind::Connect
-        } else if e.is_decode() {
-            HttpErrorKind::Decode
-        } else {
-            HttpErrorKind::Unknown
-        };
-
-        // Reqwest error variants aren't great, attempt to refine them
-        let mut source = e.source();
-        while kind == HttpErrorKind::Unknown {
-            if let Some(e) = source {
-                if let Some(e) = e.downcast_ref::<hyper::Error>() {
-                    if e.is_closed() || e.is_incomplete_message() || e.is_body_write_aborted() {
-                        kind = HttpErrorKind::Request;
-                    } else if e.is_timeout() {
-                        kind = HttpErrorKind::Timeout;
-                    }
-                }
-                if let Some(e) = e.downcast_ref::<std::io::Error>() {
-                    match e.kind() {
-                        std::io::ErrorKind::TimedOut => kind = HttpErrorKind::Timeout,
-                        std::io::ErrorKind::ConnectionAborted
-                        | std::io::ErrorKind::ConnectionReset
-                        | std::io::ErrorKind::BrokenPipe
-                        | std::io::ErrorKind::UnexpectedEof => kind = HttpErrorKind::Interrupted,
-                        _ => {}
-                    }
-                }
-                source = e.source();
-            } else {
-                break;
+        #[cfg(all(feature = "web", target_arch = "wasm32", target_os = "unknown"))]
+        {
+            Self {
+                kind: HttpErrorKind::OpaqueTransport,
+                source: Box::new(BrowserFetchError {
+                    source: e.without_url(),
+                }),
             }
         }
-        Self {
-            kind,
-            // We strip URL as it will be included by RetryError if not sensitive
-            source: Box::new(e.without_url()),
+
+        #[cfg(not(all(feature = "web", target_arch = "wasm32", target_os = "unknown")))]
+        {
+            #[cfg(not(target_arch = "wasm32"))]
+            let is_connect = || e.is_connect();
+            #[cfg(target_arch = "wasm32")]
+            let is_connect = || false;
+
+            let mut kind = if e.is_timeout() {
+                HttpErrorKind::Timeout
+            } else if is_connect() {
+                HttpErrorKind::Connect
+            } else if e.is_decode() {
+                HttpErrorKind::Decode
+            } else {
+                HttpErrorKind::Unknown
+            };
+
+            // Reqwest error variants aren't great, attempt to refine them
+            let mut source = e.source();
+            while kind == HttpErrorKind::Unknown {
+                if let Some(e) = source {
+                    #[cfg(all(
+                        feature = "hyper",
+                        not(all(target_arch = "wasm32", target_os = "unknown"))
+                    ))]
+                    if let Some(e) = e.downcast_ref::<hyper::Error>() {
+                        if e.is_closed() || e.is_incomplete_message() || e.is_body_write_aborted() {
+                            kind = HttpErrorKind::Request;
+                        } else if e.is_timeout() {
+                            kind = HttpErrorKind::Timeout;
+                        }
+                    }
+                    if let Some(e) = e.downcast_ref::<std::io::Error>() {
+                        match e.kind() {
+                            std::io::ErrorKind::TimedOut => kind = HttpErrorKind::Timeout,
+                            std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::UnexpectedEof => {
+                                kind = HttpErrorKind::Interrupted
+                            }
+                            _ => {}
+                        }
+                    }
+                    source = e.source();
+                } else {
+                    break;
+                }
+            }
+            Self {
+                kind,
+                // We strip URL as it will be included by RetryError if not sensitive
+                source: Box::new(e.without_url()),
+            }
         }
     }
 
     /// Returns the [`HttpErrorKind`]
     pub fn kind(&self) -> HttpErrorKind {
         self.kind
+    }
+
+    pub(crate) fn has_source<E>(&self) -> bool
+    where
+        E: Error + 'static,
+    {
+        self.source.downcast_ref::<E>().is_some()
     }
 }
 
@@ -216,7 +387,10 @@ impl HttpClient {
 }
 
 #[async_trait]
-#[cfg(all(feature = "reqwest", not(target_arch = "wasm32")))]
+#[cfg(all(
+    feature = "reqwest",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
 impl HttpService for reqwest::Client {
     async fn call(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
         let (parts, body) = req.into_parts();
@@ -236,10 +410,16 @@ impl HttpService for reqwest::Client {
 }
 
 #[async_trait]
-#[cfg(all(feature = "reqwest", target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(all(
+    feature = "reqwest",
+    feature = "web",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
 impl HttpService for reqwest::Client {
     async fn call(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
         use futures_channel::{mpsc, oneshot};
+        use futures_util::future::Abortable;
         use futures_util::{SinkExt, StreamExt, TryStreamExt};
         use http_body_util::{Empty, StreamBody};
         use wasm_bindgen_futures::spawn_local;
@@ -252,38 +432,65 @@ impl HttpService for reqwest::Client {
 
         let (mut tx, rx) = mpsc::channel(1);
         let (tx_parts, rx_parts) = oneshot::channel();
+        let (abort_handle, abort_registration) = AbortHandle::new_pair();
+        let abort_guard = AbortOnDrop(abort_handle);
         let res_fut = self.execute(req);
 
         spawn_local(async move {
-            match res_fut.await.map_err(HttpError::reqwest) {
-                Err(err) => {
-                    let _ = tx_parts.send(Err(err));
-                    drop(tx);
-                }
-                Ok(res) => {
-                    let (mut parts, _) = http::Response::new(Empty::<()>::new()).into_parts();
-                    parts.headers = res.headers().clone();
-                    parts.status = res.status();
-                    let _ = tx_parts.send(Ok(parts));
-                    let mut stream = res.bytes_stream().map_err(HttpError::reqwest);
-                    while let Some(chunk) = stream.next().await {
-                        if let Err(_e) = tx.send(chunk).await {
-                            // Disconnected due to a transitive drop of the receiver
-                            break;
+            let bridge = async move {
+                match res_fut.await.map_err(HttpError::reqwest) {
+                    Err(err) => {
+                        let _ = tx_parts.send(Err(err));
+                        drop(tx);
+                    }
+                    Ok(res) => {
+                        let (mut parts, _) = http::Response::new(Empty::<()>::new()).into_parts();
+                        parts.headers = res.headers().clone();
+                        parts.status = res.status();
+                        if tx_parts.send(Ok(parts)).is_err() {
+                            return;
+                        }
+                        let mut stream = res.bytes_stream().map_err(HttpError::reqwest);
+                        while let Some(chunk) = stream.next().await {
+                            if tx.send(chunk).await.is_err() {
+                                return;
+                            }
                         }
                     }
                 }
-            }
+            };
+            let _ = Abortable::new(bridge, abort_registration).await;
         });
 
-        let parts = rx_parts.await.unwrap()?;
+        let parts = rx_parts
+            .await
+            .map_err(|_| HttpError::new(HttpErrorKind::OpaqueTransport, BrowserBridgeClosed))??;
         let safe_stream = rx.map(|chunk| {
-            let frame = hyper::body::Frame::data(chunk?);
+            let frame = http_body::Frame::data(chunk?);
             Ok(frame)
         });
-        let body = HttpResponseBody::new(StreamBody::new(safe_stream));
+        let body = HttpResponseBody::new(AbortOnDropBody {
+            body: StreamBody::new(safe_stream),
+            _abort: abort_guard,
+        });
 
         Ok(HttpResponse::from_parts(parts, body))
+    }
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+    use futures_util::future::{Abortable, pending};
+
+    #[test]
+    fn dropping_guard_aborts_owned_task() {
+        let (handle, registration) = AbortHandle::new_pair();
+        let guard = AbortOnDrop(handle);
+        drop(guard);
+
+        let result = futures_executor::block_on(Abortable::new(pending::<()>(), registration));
+        assert!(result.is_err());
     }
 }
 
@@ -298,13 +505,21 @@ pub trait HttpConnector: std::fmt::Debug + Send + Sync + 'static {
 #[allow(missing_copy_implementations)]
 #[cfg(all(
     feature = "reqwest",
-    not(all(target_arch = "wasm32", target_os = "wasi"))
+    not(all(target_arch = "wasm32", target_os = "wasi")),
+    any(
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        feature = "web"
+    )
 ))]
 pub struct ReqwestConnector {}
 
 #[cfg(all(
     feature = "reqwest",
-    not(all(target_arch = "wasm32", target_os = "wasi"))
+    not(all(target_arch = "wasm32", target_os = "wasi")),
+    any(
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        feature = "web"
+    )
 ))]
 impl HttpConnector for ReqwestConnector {
     fn connect(&self, options: &ClientOptions) -> crate::Result<HttpClient> {
@@ -350,12 +565,20 @@ impl HttpConnector for ReqwestConnector {
 /// ```
 #[derive(Debug)]
 #[allow(missing_copy_implementations)]
-#[cfg(all(feature = "reqwest", not(target_arch = "wasm32")))]
+#[cfg(all(
+    feature = "reqwest",
+    feature = "tokio",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
 pub struct SpawnedReqwestConnector {
     runtime: Handle,
 }
 
-#[cfg(all(feature = "reqwest", not(target_arch = "wasm32")))]
+#[cfg(all(
+    feature = "reqwest",
+    feature = "tokio",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
 impl SpawnedReqwestConnector {
     /// Create a new [`SpawnedReqwestConnector`] with the provided [`Handle`] to
     /// a tokio [`Runtime`]
@@ -366,7 +589,11 @@ impl SpawnedReqwestConnector {
     }
 }
 
-#[cfg(all(feature = "reqwest", not(target_arch = "wasm32")))]
+#[cfg(all(
+    feature = "reqwest",
+    feature = "tokio",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
 impl HttpConnector for SpawnedReqwestConnector {
     fn connect(&self, options: &ClientOptions) -> crate::Result<HttpClient> {
         let spawn_service = super::SpawnService::new(options.client()?, self.runtime.clone());
@@ -374,29 +601,21 @@ impl HttpConnector for SpawnedReqwestConnector {
     }
 }
 
-#[cfg(all(feature = "reqwest", target_arch = "wasm32", target_os = "wasi"))]
+#[cfg(not(all(
+    feature = "reqwest",
+    not(all(target_arch = "wasm32", target_os = "wasi")),
+    any(
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        feature = "web"
+    )
+)))]
 pub(crate) fn http_connector(
     custom: Option<Arc<dyn HttpConnector>>,
 ) -> crate::Result<Arc<dyn HttpConnector>> {
     match custom {
         Some(x) => Ok(x),
         None => Err(crate::Error::NotSupported {
-            source: "reqwest is not supported on the WASI architecture; \
-                supply a custom HttpConnector via `.with_http_connector(...)`"
-                .to_string()
-                .into(),
-        }),
-    }
-}
-
-#[cfg(all(not(feature = "reqwest"), target_arch = "wasm32", target_os = "wasi"))]
-pub(crate) fn http_connector(
-    custom: Option<Arc<dyn HttpConnector>>,
-) -> crate::Result<Arc<dyn HttpConnector>> {
-    match custom {
-        Some(x) => Ok(x),
-        None => Err(crate::Error::NotSupported {
-            source: "WASI architectures must provide an HttpConnector"
+            source: "this HTTP profile must provide an HttpConnector or enable the built-in reqwest host capability"
                 .to_string()
                 .into(),
         }),
@@ -405,7 +624,11 @@ pub(crate) fn http_connector(
 
 #[cfg(all(
     feature = "reqwest",
-    not(all(target_arch = "wasm32", target_os = "wasi"))
+    not(all(target_arch = "wasm32", target_os = "wasi")),
+    any(
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        feature = "web"
+    )
 ))]
 pub(crate) fn http_connector(
     custom: Option<Arc<dyn HttpConnector>>,
@@ -413,23 +636,5 @@ pub(crate) fn http_connector(
     match custom {
         Some(x) => Ok(x),
         None => Ok(Arc::new(ReqwestConnector {})),
-    }
-}
-
-#[cfg(all(
-    not(feature = "reqwest"),
-    not(all(target_arch = "wasm32", target_os = "wasi"))
-))]
-pub(crate) fn http_connector(
-    custom: Option<Arc<dyn HttpConnector>>,
-) -> crate::Result<Arc<dyn HttpConnector>> {
-    match custom {
-        Some(x) => Ok(x),
-        None => Err(crate::Error::NotSupported {
-            source: "no built-in HTTP transport: enable the `reqwest` feature \
-                or supply a custom HttpConnector via `.with_http_connector(...)`"
-                .to_string()
-                .into(),
-        }),
     }
 }

@@ -276,8 +276,7 @@ impl<T: Signer> Signer for PrefixStore<T> {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg(test)]
+#[cfg(all(test, feature = "fs", not(target_arch = "wasm32")))]
 mod tests {
     use std::slice;
 
