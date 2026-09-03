@@ -23,7 +23,7 @@ use object_store::http::{HttpBuilder, HttpStore};
 use object_store::path::Path;
 use object_store::{
     BackoffConfig, ClientOptions, Error, GetOptions, GetRange, GetResultPayload, ObjectStore,
-    RetryConfig,
+    ObjectStoreExt, RetryConfig,
 };
 use std::error::Error as StdError;
 use std::time::Duration;
@@ -62,18 +62,67 @@ fn invalid_response(error: Error) -> Result<Box<GetResponseError>, JsValue> {
     }
 }
 
-fn has_opaque_transport(error: &(dyn StdError + 'static)) -> bool {
+fn has_http_error_kind(error: &(dyn StdError + 'static), kind: HttpErrorKind) -> bool {
     let mut current = Some(error);
     while let Some(source) = current {
         if source
             .downcast_ref::<HttpError>()
-            .is_some_and(|error| error.kind() == HttpErrorKind::OpaqueTransport)
+            .is_some_and(|error| error.kind() == kind)
         {
             return true;
         }
         current = source.source();
     }
     false
+}
+
+async fn configured_timeout(base_url: &str, case: &str) -> Result<String, JsValue> {
+    let retry = RetryConfig {
+        max_retries: 0,
+        ..retry_config(20)
+    };
+    let store = HttpBuilder::new()
+        .with_url(base_url)
+        .with_client_options(
+            ClientOptions::new()
+                .with_allow_http(true)
+                .with_timeout(Duration::from_millis(50)),
+        )
+        .with_retry(retry)
+        .build()
+        .map_err(js_error)?;
+    let expected_range = if case == "timeout-mid-body" {
+        0..131_072
+    } else {
+        0..10
+    };
+    let request = Box::pin(async {
+        store
+            .get_opts(
+                &Path::from(case),
+                GetOptions::new().with_range(Some(GetRange::Bounded(expected_range))),
+            )
+            .await?
+            .bytes()
+            .await
+    });
+    let harness_deadline = Box::pin(TimeoutFuture::new(500));
+    let error = match select(request, harness_deadline).await {
+        Either::Left((result, _)) => result.expect_err("configured timeout case must fail"),
+        Either::Right(((), pending)) => {
+            drop(pending);
+            return Err(js_error(format!(
+                "configured timeout did not terminate {case}"
+            )));
+        }
+    };
+    if !has_http_error_kind(&error, HttpErrorKind::Timeout) {
+        return Err(js_error(format!(
+            "configured timeout returned the wrong error for {case}: {error:?}"
+        )));
+    }
+    TimeoutFuture::new(100).await;
+    Ok(format!("timeout:{case}"))
 }
 
 async fn ranged_bytes(base_url: &str, case: &str) -> Result<Vec<u8>, Error> {
@@ -121,6 +170,26 @@ async fn expect_response_error(base_url: &str, case: &str) -> Result<String, JsV
         Ok(format!("typed:{case}"))
     } else {
         Err(js_error(format!("wrong typed error for {case}: {error:?}")))
+    }
+}
+
+async fn expect_full_get_encoding_error(base_url: &str) -> Result<String, JsValue> {
+    let store = store(base_url, 20).map_err(js_error)?;
+    let error = store
+        .get(&Path::from("encoded-full-response"))
+        .await
+        .expect_err("encoded browser full GET must fail before exposing its body");
+    let error = invalid_response(error)?;
+    if matches!(
+        *error,
+        GetResponseError::EncodedRangeResponse { ref actual }
+            if actual.as_deref() == Some("gzip")
+    ) {
+        Ok("typed:encoded-full-response".into())
+    } else {
+        Err(js_error(format!(
+            "wrong typed error for encoded-full-response: {error:?}"
+        )))
     }
 }
 
@@ -203,7 +272,9 @@ pub async fn run_case(base_url: String, case: String) -> Result<String, JsValue>
             Ok(bytes) => Err(js_error(format!(
                 "CORS rejection unexpectedly returned {bytes:?}"
             ))),
-            Err(error) if has_opaque_transport(&error) => Ok("opaque:cors-rejection".into()),
+            Err(error) if has_http_error_kind(&error, HttpErrorKind::OpaqueTransport) => {
+                Ok("opaque:cors-rejection".into())
+            }
             Err(error) => Err(js_error(format!(
                 "CORS rejection was not opaque transport: {error:?}"
             ))),
@@ -211,6 +282,10 @@ pub async fn run_case(base_url: String, case: String) -> Result<String, JsValue>
         "cancel-before-headers" => cancel_before_headers(&base_url).await,
         "cancel-mid-body" => cancel_mid_body(&base_url).await,
         "cancel-during-backoff" => cancel_during_backoff(&base_url).await,
+        "timeout-before-headers" | "timeout-mid-body" => {
+            configured_timeout(&base_url, &case).await
+        }
+        "encoded-full-response" => expect_full_get_encoding_error(&base_url).await,
         _ => expect_response_error(&base_url, &case).await,
     }
 }

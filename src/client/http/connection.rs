@@ -75,6 +75,13 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 #[cfg(all(
     feature = "reqwest",
+    feature = "web",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
+use std::time::Duration;
+#[cfg(all(
+    feature = "reqwest",
     feature = "tokio",
     not(all(target_arch = "wasm32", target_os = "unknown"))
 ))]
@@ -101,9 +108,73 @@ pub struct HttpError {
     target_os = "unknown"
 ))]
 #[derive(Debug, thiserror::Error)]
-#[error("browser Fetch failed: {source}")]
+#[error("browser HTTP request failed: {source}")]
 struct BrowserFetchError {
     source: reqwest::Error,
+}
+
+#[derive(Debug, Copy, Clone, thiserror::Error)]
+#[cfg(all(
+    feature = "reqwest",
+    feature = "web",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
+enum BrowserTimeoutError {
+    #[error("browser request exceeded the overall request timeout")]
+    Overall,
+    #[error("browser request did not receive response headers before the connect timeout")]
+    Connect,
+    #[error("browser response body made no progress before the read timeout")]
+    Read,
+}
+
+#[derive(Debug)]
+#[cfg(all(
+    feature = "reqwest",
+    feature = "web",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
+struct BrowserReqwestClient {
+    client: reqwest::Client,
+    timeout: Option<Duration>,
+    connect_timeout: Option<Duration>,
+    read_timeout: Option<Duration>,
+}
+
+#[cfg(all(
+    feature = "reqwest",
+    feature = "web",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
+fn browser_timeout_millis(timeout: Duration) -> u32 {
+    timeout.as_millis().min(i32::MAX as u128) as u32
+}
+
+#[cfg(all(
+    feature = "reqwest",
+    feature = "web",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
+fn browser_phase_timeout(
+    started: web_time::Instant,
+    overall: Option<Duration>,
+    phase: Option<(Duration, BrowserTimeoutError)>,
+) -> Option<(Duration, BrowserTimeoutError)> {
+    let overall = overall.map(|timeout| {
+        (
+            timeout.saturating_sub(started.elapsed()),
+            BrowserTimeoutError::Overall,
+        )
+    });
+    match (overall, phase) {
+        (Some(overall), Some(phase)) => Some(if overall.0 <= phase.0 { overall } else { phase }),
+        (Some(timeout), None) | (None, Some(timeout)) => Some(timeout),
+        (None, None) => None,
+    }
 }
 
 #[derive(Debug)]
@@ -239,8 +310,13 @@ impl HttpError {
     pub(crate) fn reqwest(e: reqwest::Error) -> Self {
         #[cfg(all(feature = "web", target_arch = "wasm32", target_os = "unknown"))]
         {
+            let kind = if e.is_timeout() {
+                HttpErrorKind::Timeout
+            } else {
+                HttpErrorKind::OpaqueTransport
+            };
             Self {
-                kind: HttpErrorKind::OpaqueTransport,
+                kind,
                 source: Box::new(BrowserFetchError {
                     source: e.without_url(),
                 }),
@@ -416,11 +492,12 @@ impl HttpService for reqwest::Client {
     target_arch = "wasm32",
     target_os = "unknown"
 ))]
-impl HttpService for reqwest::Client {
+impl HttpService for BrowserReqwestClient {
     async fn call(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
         use futures_channel::{mpsc, oneshot};
-        use futures_util::future::Abortable;
+        use futures_util::future::{Abortable, Either, select};
         use futures_util::{SinkExt, StreamExt, TryStreamExt};
+        use gloo_timers::future::TimeoutFuture;
         use http_body_util::{Empty, StreamBody};
         use wasm_bindgen_futures::spawn_local;
 
@@ -434,11 +511,34 @@ impl HttpService for reqwest::Client {
         let (tx_parts, rx_parts) = oneshot::channel();
         let (abort_handle, abort_registration) = AbortHandle::new_pair();
         let abort_guard = AbortOnDrop(abort_handle);
-        let res_fut = self.execute(req);
+        let res_fut = self.client.execute(req);
+        let request_started = web_time::Instant::now();
+        let timeout = self.timeout;
+        let connect_timeout = self.connect_timeout;
+        let read_timeout = self.read_timeout;
 
         spawn_local(async move {
             let bridge = async move {
-                match res_fut.await.map_err(HttpError::reqwest) {
+                let response = match browser_phase_timeout(
+                    request_started,
+                    timeout,
+                    connect_timeout.map(|timeout| (timeout, BrowserTimeoutError::Connect)),
+                ) {
+                    Some((timeout, timeout_error)) => {
+                        let request = Box::pin(res_fut);
+                        let deadline =
+                            Box::pin(TimeoutFuture::new(browser_timeout_millis(timeout)));
+                        match select(request, deadline).await {
+                            Either::Left((response, _)) => response.map_err(HttpError::reqwest),
+                            Either::Right(((), _)) => {
+                                Err(HttpError::new(HttpErrorKind::Timeout, timeout_error))
+                            }
+                        }
+                    }
+                    None => res_fut.await.map_err(HttpError::reqwest),
+                };
+
+                match response {
                     Err(err) => {
                         let _ = tx_parts.send(Err(err));
                         drop(tx);
@@ -451,7 +551,35 @@ impl HttpService for reqwest::Client {
                             return;
                         }
                         let mut stream = res.bytes_stream().map_err(HttpError::reqwest);
-                        while let Some(chunk) = stream.next().await {
+                        loop {
+                            let next = match browser_phase_timeout(
+                                request_started,
+                                timeout,
+                                read_timeout.map(|timeout| (timeout, BrowserTimeoutError::Read)),
+                            ) {
+                                Some((timeout, timeout_error)) => {
+                                    let chunk = Box::pin(stream.next());
+                                    let deadline = Box::pin(TimeoutFuture::new(
+                                        browser_timeout_millis(timeout),
+                                    ));
+                                    match select(chunk, deadline).await {
+                                        Either::Left((chunk, _)) => chunk,
+                                        Either::Right(((), _)) => {
+                                            let _ = tx
+                                                .send(Err(HttpError::new(
+                                                    HttpErrorKind::Timeout,
+                                                    timeout_error,
+                                                )))
+                                                .await;
+                                            return;
+                                        }
+                                    }
+                                }
+                                None => stream.next().await,
+                            };
+                            let Some(chunk) = next else {
+                                break;
+                            };
                             if tx.send(chunk).await.is_err() {
                                 return;
                             }
@@ -523,8 +651,26 @@ pub struct ReqwestConnector {}
 ))]
 impl HttpConnector for ReqwestConnector {
     fn connect(&self, options: &ClientOptions) -> crate::Result<HttpClient> {
-        let client = options.client()?;
-        Ok(HttpClient::new(client))
+        #[cfg(all(feature = "web", target_arch = "wasm32", target_os = "unknown"))]
+        {
+            let client = BrowserReqwestClient {
+                client: options.client()?,
+                timeout: options.timeout.as_ref().map(|x| x.get()).transpose()?,
+                connect_timeout: options
+                    .connect_timeout
+                    .as_ref()
+                    .map(|x| x.get())
+                    .transpose()?,
+                read_timeout: options.read_timeout.as_ref().map(|x| x.get()).transpose()?,
+            };
+            Ok(HttpClient::new(client))
+        }
+
+        #[cfg(not(all(feature = "web", target_arch = "wasm32", target_os = "unknown")))]
+        {
+            let client = options.client()?;
+            Ok(HttpClient::new(client))
+        }
     }
 }
 

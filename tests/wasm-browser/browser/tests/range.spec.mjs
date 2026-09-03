@@ -136,3 +136,20 @@ test("dropping during backoff suppresses later requests", async ({ page }) => {
   const observed = await state("cancel-during-backoff");
   expect(observed.requests).toHaveLength(1);
 });
+
+for (const caseName of ["timeout-before-headers", "timeout-mid-body"]) {
+  test(`configured timeout aborts ${caseName}`, async ({ page }) => {
+    await reset(caseName);
+    expect(await run(page, caseName)).toBe(`timeout:${caseName}`);
+    const observed = await state(caseName);
+    expect(observed.requests).toHaveLength(1);
+    expect(observed.aborts).toBeGreaterThan(0);
+  });
+}
+
+test("browser rejects a transparently decoded full GET before exposing bytes", async ({ page }) => {
+  await reset("encoded-full-response");
+  expect(await run(page, "encoded-full-response")).toBe("typed:encoded-full-response");
+  const observed = await state("encoded-full-response");
+  expect(observed.requests).toEqual([{ range: null, ifRange: null }]);
+});

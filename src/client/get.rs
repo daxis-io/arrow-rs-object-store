@@ -46,6 +46,13 @@ pub(crate) trait GetClient: Send + Sync + 'static {
     /// Configure the [`HeaderConfig`] for this client
     const HEADER_CONFIG: HeaderConfig;
 
+    /// Whether the transport may transparently transform content-encoded bodies.
+    const REQUIRE_IDENTITY_ENCODING: bool = cfg!(all(
+        feature = "web",
+        target_arch = "wasm32",
+        target_os = "unknown"
+    ));
+
     fn retry_config(&self) -> &RetryConfig;
 
     async fn get_request(
@@ -274,11 +281,12 @@ impl<T: GetClient> GetContext<T> {
             .await?;
 
         let (parts, body) = request.into_parts();
-        let (range, meta) = get_range_meta(
+        let (range, meta) = get_range_meta_with_policy(
             T::HEADER_CONFIG,
             &self.location,
             self.options.range.as_ref(),
             &parts,
+            T::REQUIRE_IDENTITY_ENCODING,
         )
         .map_err(|error| Self::metadata_err(&self.location, error))?;
 
@@ -417,6 +425,10 @@ impl<T: GetClient> GetContext<T> {
                                 ));
                             }
 
+                            if T::REQUIRE_IDENTITY_ENCODING {
+                                validate_identity_encoding(&parts.headers)
+                                    .map_err(|error| Self::response_err(&ctx.location, error))?;
+                            }
                             let content_range = validate_range_response(&parts.headers)
                                 .map_err(|error| Self::response_err(&ctx.location, error))?;
                             if content_range.size != object_size {
@@ -446,6 +458,9 @@ impl<T: GetClient> GetContext<T> {
                                 &ctx.location,
                                 GetResponseError::StrongValidatorRequired { actual: etag },
                             ));
+                        }
+                        (Err(e), _) if e.kind() == HttpErrorKind::Timeout => {
+                            return Err(Self::generic_err(e));
                         }
                         (Err(_), _) => {
                             return Err(Self::response_err(
@@ -485,12 +500,26 @@ impl<T: GetClient> GetContext<T> {
     }
 }
 
+#[cfg(test)]
 fn get_range_meta(
     cfg: HeaderConfig,
     location: &Path,
     range: Option<&GetRange>,
     response: &http::response::Parts,
 ) -> Result<(Range<u64>, ObjectMeta), GetMetadataError> {
+    get_range_meta_with_policy(cfg, location, range, response, false)
+}
+
+fn get_range_meta_with_policy(
+    cfg: HeaderConfig,
+    location: &Path,
+    range: Option<&GetRange>,
+    response: &http::response::Parts,
+    require_identity_encoding: bool,
+) -> Result<(Range<u64>, ObjectMeta), GetMetadataError> {
+    if require_identity_encoding {
+        validate_identity_encoding(&response.headers)?;
+    }
     let range_response = if range.is_some() {
         if response.status != StatusCode::PARTIAL_CONTENT {
             return Err(GetResponseError::NonPartialResponse {
@@ -525,7 +554,6 @@ fn get_range_meta(
 }
 
 fn validate_range_response(headers: &http::HeaderMap) -> Result<ContentRange, GetResponseError> {
-    validate_identity_encoding(headers)?;
     let content_range = parse_range(headers)?;
     let content_length = headers
         .get(CONTENT_LENGTH)
@@ -1350,7 +1378,7 @@ mod tests {
     }
 
     #[test]
-    fn test_get_range_meta_rejects_encoded_body() {
+    fn test_get_range_meta_accepts_encoded_representation() {
         let path = Path::from("test");
         let get_range = GetRange::from(2..5);
         let resp = make_response(
@@ -1360,7 +1388,29 @@ mod tests {
             Some(vec![("content-encoding", "gzip")]),
         );
 
-        let err = get_range_meta(CFG, &path, Some(&get_range), &resp).unwrap_err();
+        let (range, meta) = get_range_meta(CFG, &path, Some(&get_range), &resp).unwrap();
+        let attributes = get_attributes(CFG, &resp.headers).unwrap();
+        assert_eq!(range, 2..5);
+        assert_eq!(meta.size, 12);
+        assert_eq!(
+            attributes.get(&Attribute::ContentEncoding),
+            Some(&"gzip".into())
+        );
+    }
+
+    #[test]
+    fn test_get_range_meta_rejects_encoded_transforming_transport() {
+        let path = Path::from("test");
+        let get_range = GetRange::from(2..5);
+        let resp = make_response(
+            3,
+            StatusCode::PARTIAL_CONTENT,
+            Some("bytes 2-4/12"),
+            Some(vec![("content-encoding", "gzip")]),
+        );
+
+        let err =
+            get_range_meta_with_policy(CFG, &path, Some(&get_range), &resp, true).unwrap_err();
         assert!(matches!(
             metadata_response_error(&err),
             GetResponseError::EncodedRangeResponse { actual }

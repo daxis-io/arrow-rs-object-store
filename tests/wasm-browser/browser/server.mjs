@@ -2,6 +2,7 @@ import http from "node:http";
 import { readFile } from "node:fs/promises";
 import { dirname, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
 
 const root = dirname(fileURLToPath(import.meta.url));
 const records = new Map();
@@ -114,7 +115,23 @@ const dataServer = http.createServer(async (request, response) => {
     }, 1_000);
     return;
   }
+  if (name === "timeout-before-headers") {
+    setTimeout(() => {
+      if (!response.destroyed) partial(response, "helloworld", 0, 9, 10);
+    }, 1_000);
+    return;
+  }
   if (name === "cancel-mid-body") {
+    response.socket.setNoDelay(true);
+    response.writeHead(206, { ...cors, "Content-Length": "131072", "Content-Range": "bytes 0-131071/131072", ETag: '"v1"' });
+    response.flushHeaders();
+    response.write(Buffer.alloc(65_536, 0x61));
+    setTimeout(() => {
+      if (!response.destroyed) response.end(Buffer.alloc(65_536, 0x62));
+    }, 2_000);
+    return;
+  }
+  if (name === "timeout-mid-body") {
     response.socket.setNoDelay(true);
     response.writeHead(206, { ...cors, "Content-Length": "131072", "Content-Range": "bytes 0-131071/131072", ETag: '"v1"' });
     response.flushHeaders();
@@ -136,6 +153,17 @@ const dataServer = http.createServer(async (request, response) => {
   }
   if (name === "initial-success" || name === "transient-status") {
     partial(response, "helloworld", 0, 9, 10);
+    return;
+  }
+  if (name === "encoded-full-response") {
+    const body = gzipSync("helloworld");
+    response.writeHead(200, {
+      ...cors,
+      "Content-Length": String(body.length),
+      "Content-Encoding": "gzip",
+      ETag: '"v1"',
+    });
+    response.end(body);
     return;
   }
 
