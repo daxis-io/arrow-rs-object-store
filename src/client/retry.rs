@@ -476,7 +476,8 @@ impl RetryableRequest {
                         HttpErrorKind::Timeout | HttpErrorKind::Interrupted => is_idempotent,
                         HttpErrorKind::Unknown
                         | HttpErrorKind::Decode
-                        | HttpErrorKind::OpaqueTransport => false,
+                        | HttpErrorKind::OpaqueTransport
+                        | HttpErrorKind::Policy => false,
                     };
 
                     if ctx.exhausted() || !do_retry {

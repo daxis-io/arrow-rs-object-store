@@ -154,6 +154,11 @@ name = "get_range_file"
 path = "tests/get_range_file.rs"
 required-features = ["fs"]
 
+[[test]]
+name = "http_base_production_retry"
+path = "tests/http_base_production_retry.rs"
+required-features = ["http-base"]
+
 # Keep this checkout independent when it is nested beneath another Cargo workspace.
 [workspace]
 resolver = "2"

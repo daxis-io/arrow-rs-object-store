@@ -417,7 +417,10 @@ impl Default for ClientOptions {
             allow_http: Default::default(),
             allow_invalid_certificates: Default::default(),
             timeout: Some(Duration::from_secs(30).into()),
+            #[cfg(not(all(feature = "web", target_arch = "wasm32", target_os = "unknown")))]
             connect_timeout: Some(Duration::from_secs(5).into()),
+            #[cfg(all(feature = "web", target_arch = "wasm32", target_os = "unknown"))]
+            connect_timeout: None,
             read_timeout: None,
             pool_idle_timeout: None,
             pool_max_idle_per_host: None,
@@ -721,7 +724,11 @@ impl ClientOptions {
     ///
     /// Timeout errors are retried, subject to the [`RetryConfig`]
     ///
-    /// Default is 5 seconds
+    /// Default is 5 seconds on native targets. The built-in browser connector
+    /// cannot observe connection establishment separately from the overall
+    /// Fetch request and therefore defaults this option to disabled. Explicit
+    /// browser connect timeouts are rejected; use [`Self::with_timeout`] for an
+    /// overall browser request deadline.
     ///
     /// # See Also
     /// * [`Self::with_timeout`] to set a timeout for the overall request
@@ -1147,6 +1154,20 @@ pub(crate) use cloud::*;
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    #[cfg(not(all(feature = "web", target_arch = "wasm32", target_os = "unknown")))]
+    fn native_default_retains_connect_timeout() {
+        assert_eq!(
+            ClientOptions::default()
+                .connect_timeout
+                .as_ref()
+                .unwrap()
+                .get()
+                .unwrap(),
+            Duration::from_secs(5)
+        );
+    }
 
     #[test]
     fn client_test_config_from_map() {

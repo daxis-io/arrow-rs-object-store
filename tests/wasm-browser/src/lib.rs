@@ -49,6 +49,14 @@ fn store(base_url: &str, backoff_ms: u64) -> Result<HttpStore, Error> {
         .build()
 }
 
+fn strict_store(base_url: &str, backoff_ms: u64) -> Result<HttpStore, Error> {
+    HttpBuilder::new()
+        .with_url(base_url)
+        .with_client_options(ClientOptions::new())
+        .with_retry(retry_config(backoff_ms))
+        .build()
+}
+
 fn js_error(error: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&error.to_string())
 }
@@ -193,6 +201,128 @@ async fn expect_full_get_encoding_error(base_url: &str) -> Result<String, JsValu
     }
 }
 
+async fn expect_unsolicited_partial(base_url: &str, case: &str) -> Result<String, JsValue> {
+    let store = store(base_url, 20).map_err(js_error)?;
+    let error = store
+        .get(&Path::from(case))
+        .await
+        .expect_err("an unsolicited 206 response must fail before exposing its body");
+    let error = invalid_response(error)?;
+    if matches!(*error, GetResponseError::UnsolicitedPartialResponse) {
+        Ok(format!("typed:{case}"))
+    } else {
+        Err(js_error(format!(
+            "wrong typed error for unsolicited 206 response: {error:?}"
+        )))
+    }
+}
+
+async fn expect_transport_policy_error(base_url: &str, case: &str) -> Result<String, JsValue> {
+    let store = strict_store(base_url, 20).map_err(js_error)?;
+    let error = store
+        .get(&Path::from(case))
+        .await
+        .expect_err("strict browser transport policy must reject this request");
+    if has_http_error_kind(&error, HttpErrorKind::Policy) {
+        Ok(format!("policy:{case}"))
+    } else {
+        Err(js_error(format!(
+            "browser transport policy returned the wrong error for {case}: {error:?}"
+        )))
+    }
+}
+
+async fn allow_http_succeeds(base_url: &str) -> Result<String, JsValue> {
+    let store = store(base_url, 20).map_err(js_error)?;
+    let bytes = store
+        .get(&Path::from("read-timeout-cleared"))
+        .await
+        .map_err(js_error)?
+        .bytes()
+        .await
+        .map_err(js_error)?;
+    if bytes.as_ref() == b"helloworld" {
+        Ok("bytes:allow-http".into())
+    } else {
+        Err(js_error(format!("wrong allow-http bytes: {bytes:?}")))
+    }
+}
+
+fn explicit_connect_timeout_is_unsupported(base_url: &str) -> Result<String, JsValue> {
+    let result = HttpBuilder::new()
+        .with_url(base_url)
+        .with_client_options(
+            ClientOptions::new()
+                .with_allow_http(true)
+                .with_connect_timeout(Duration::from_millis(50)),
+        )
+        .build();
+    match result {
+        Err(Error::NotSupported { source }) if source.to_string().contains("connect timeout") => {
+            Ok("unsupported:connect-timeout".into())
+        }
+        Err(error) => Err(js_error(format!(
+            "explicit browser connect timeout returned the wrong error: {error:?}"
+        ))),
+        Ok(_) => Err(js_error(
+            "explicit browser connect timeout unexpectedly built a connector",
+        )),
+    }
+}
+
+async fn disabled_overall_timeout_allows_delayed_headers(
+    base_url: &str,
+) -> Result<String, JsValue> {
+    let retry = RetryConfig {
+        max_retries: 0,
+        ..retry_config(20)
+    };
+    let store = HttpBuilder::new()
+        .with_url(base_url)
+        .with_client_options(
+            ClientOptions::new()
+                .with_allow_http(true)
+                .with_timeout_disabled(),
+        )
+        .with_retry(retry)
+        .build()
+        .map_err(js_error)?;
+    let bytes = store
+        .get(&Path::from("disabled-overall-delayed-headers"))
+        .await
+        .map_err(js_error)?
+        .bytes()
+        .await
+        .map_err(js_error)?;
+    if bytes.as_ref() == b"helloworld" {
+        Ok("bytes:disabled-overall-delayed-headers".into())
+    } else {
+        Err(js_error(format!("wrong delayed response bytes: {bytes:?}")))
+    }
+}
+
+async fn read_timeout_cleared(base_url: &str) -> Result<String, JsValue> {
+    let store = HttpBuilder::new()
+        .with_url(base_url)
+        .with_client_options(
+            ClientOptions::new()
+                .with_allow_http(true)
+                .with_timeout_disabled()
+                .with_read_timeout(Duration::from_secs(2)),
+        )
+        .with_retry(retry_config(20))
+        .build()
+        .map_err(js_error)?;
+    store
+        .get(&Path::from("read-timeout-cleared"))
+        .await
+        .map_err(js_error)?
+        .bytes()
+        .await
+        .map_err(js_error)?;
+    Ok("bytes:read-timeout-cleared".into())
+}
+
 async fn cancel_before_headers(base_url: &str) -> Result<String, JsValue> {
     let store = store(base_url, 20).map_err(js_error)?;
     let path = Path::from("cancel-before-headers");
@@ -284,6 +414,18 @@ pub async fn run_case(base_url: String, case: String) -> Result<String, JsValue>
         "cancel-during-backoff" => cancel_during_backoff(&base_url).await,
         "timeout-before-headers" | "timeout-mid-body" => {
             configured_timeout(&base_url, &case).await
+        }
+        "strict-direct-http" | "strict-other-scheme" | "redirect-http" | "redirect-https" => {
+            expect_transport_policy_error(&base_url, &case).await
+        }
+        "allow-http" => allow_http_succeeds(&base_url).await,
+        "explicit-connect-timeout" => explicit_connect_timeout_is_unsupported(&base_url),
+        "disabled-overall-delayed-headers" => {
+            disabled_overall_timeout_allows_delayed_headers(&base_url).await
+        }
+        "read-timeout-cleared" => read_timeout_cleared(&base_url).await,
+        "unsolicited-partial" | "unsolicited-full" => {
+            expect_unsolicited_partial(&base_url, &case).await
         }
         "encoded-full-response" => expect_full_get_encoding_error(&base_url).await,
         _ => expect_response_error(&base_url, &case).await,

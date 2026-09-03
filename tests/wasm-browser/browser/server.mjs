@@ -1,4 +1,5 @@
 import http from "node:http";
+import https from "node:https";
 import { readFile } from "node:fs/promises";
 import { dirname, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,13 +8,21 @@ import { gzipSync } from "node:zlib";
 const root = dirname(fileURLToPath(import.meta.url));
 const records = new Map();
 const stateFor = (name) => {
-  if (!records.has(name)) records.set(name, { requests: [], preflights: 0, aborts: 0, corsDenied: 0 });
+  if (!records.has(name)) {
+    records.set(name, {
+      requests: [],
+      preflights: 0,
+      aborts: 0,
+      corsDenied: 0,
+      destinationRequests: 0,
+    });
+  }
   return records.get(name);
 };
 const cors = {
-  "Access-Control-Allow-Origin": "http://127.0.0.1:4173",
+  "Access-Control-Allow-Origin": "http://127.0.0.1:4174",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Range, If-Range, Content-Type",
+  "Access-Control-Allow-Headers": "Range, If-Range, Content-Type, User-Agent",
   "Access-Control-Expose-Headers": "Content-Length, Content-Range, ETag, Content-Encoding",
 };
 
@@ -84,7 +93,13 @@ const dataServer = http.createServer(async (request, response) => {
   }
   if (url.pathname === "/__reset" && request.method === "POST") {
     const caseName = url.searchParams.get("case");
-    records.set(caseName, { requests: [], preflights: 0, aborts: 0, corsDenied: 0 });
+    records.set(caseName, {
+      requests: [],
+      preflights: 0,
+      aborts: 0,
+      corsDenied: 0,
+      destinationRequests: 0,
+    });
     response.writeHead(204, cors);
     response.end();
     return;
@@ -108,6 +123,13 @@ const dataServer = http.createServer(async (request, response) => {
   });
   observeAbort(request, response, state);
   const attempt = state.requests.length;
+
+  if (name === "redirect-http-target") {
+    stateFor("redirect-http").destinationRequests += 1;
+    response.writeHead(200, { ...cors, "Content-Length": "10", ETag: '"v1"' });
+    response.end("helloworld");
+    return;
+  }
 
   if (name === "cancel-before-headers") {
     setTimeout(() => {
@@ -164,6 +186,28 @@ const dataServer = http.createServer(async (request, response) => {
       ETag: '"v1"',
     });
     response.end(body);
+    return;
+  }
+  if (name === "unsolicited-partial") {
+    partial(response, "world", 5, 9, 10);
+    return;
+  }
+  if (name === "unsolicited-full") {
+    partial(response, "helloworld", 0, 9, 10);
+    return;
+  }
+  if (name === "disabled-overall-delayed-headers") {
+    setTimeout(() => {
+      if (!response.destroyed) {
+        response.writeHead(200, { ...cors, "Content-Length": "10", ETag: '"v1"' });
+        response.end("helloworld");
+      }
+    }, 5_250);
+    return;
+  }
+  if (name === "read-timeout-cleared") {
+    response.writeHead(200, { ...cors, "Content-Length": "10", ETag: '"v1"' });
+    response.end("helloworld");
     return;
   }
 
@@ -282,12 +326,55 @@ const pageServer = http.createServer((request, response) => {
   response.end();
 });
 
+const tlsOptions = {
+  key: await readFile(join(root, "test-key.pem")),
+  cert: await readFile(join(root, "test-cert.pem")),
+};
+const redirectServer = https.createServer(tlsOptions, (request, response) => {
+  const url = new URL(request.url, "https://127.0.0.1:4175");
+  const name = url.pathname.slice(1);
+
+  if (url.pathname === "/health") {
+    response.writeHead(200, { "Content-Length": "2" });
+    response.end("ok");
+    return;
+  }
+  if (request.method === "OPTIONS") {
+    const state = stateFor(name);
+    state.preflights += 1;
+    response.writeHead(204, cors);
+    response.end();
+    return;
+  }
+  if (name === "redirect-http-target" || name === "redirect-https-target") {
+    const source = name === "redirect-http-target" ? "redirect-http" : "redirect-https";
+    stateFor(source).destinationRequests += 1;
+    response.writeHead(200, { ...cors, "Content-Length": "10", ETag: '"v1"' });
+    response.end("helloworld");
+    return;
+  }
+  if (name === "redirect-http" || name === "redirect-https") {
+    const state = stateFor(name);
+    state.requests.push({ range: request.headers.range ?? null, ifRange: request.headers["if-range"] ?? null });
+    const location = name === "redirect-http"
+      ? "http://127.0.0.1:4174/redirect-http-target"
+      : "https://127.0.0.1:4175/redirect-https-target";
+    response.writeHead(302, { ...cors, Location: location, "Content-Length": "0" });
+    response.end();
+    return;
+  }
+  response.writeHead(404, { ...cors, "Content-Length": "0" });
+  response.end();
+});
+
 pageServer.listen(4173, "127.0.0.1", () => process.stdout.write("page server listening on 4173\n"));
 dataServer.listen(4174, "127.0.0.1", () => process.stdout.write("data server listening on 4174\n"));
+redirectServer.listen(4175, "127.0.0.1", () => process.stdout.write("redirect server listening on 4175\n"));
 
 function shutdown() {
   pageServer.close();
   dataServer.close();
+  redirectServer.close();
 }
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);

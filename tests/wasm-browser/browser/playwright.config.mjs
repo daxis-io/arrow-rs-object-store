@@ -15,6 +15,7 @@ export default defineConfig({
   },
   use: {
     baseURL: "http://127.0.0.1:4174",
+    ignoreHTTPSErrors: true,
   },
   projects: [
     { name: "chromium", use: { browserName: "chromium" } },

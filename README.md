@@ -59,6 +59,19 @@ supplies JavaScript futures, timers, time, and jitter. It does not select
 Tokio, Hyper, a native TLS implementation, or filesystem support. TLS is
 provided by the browser.
 
+With the default `ClientOptions` policy (`allow_http = false`), the built-in
+browser connector accepts direct HTTPS requests only. Browser Fetch cannot
+portably reveal a redirect destination before following it, so this strict
+profile rejects every redirect before the next hop, including HTTPS-to-HTTPS
+redirects. Set `allow_http = true` only when the application intentionally
+accepts HTTP and Fetch's normal redirect behavior.
+
+Browser Fetch also does not expose the end of DNS/TCP/TLS connection
+establishment separately from response-header delivery. The browser default
+therefore disables `connect_timeout`, and an explicitly configured connect
+timeout is rejected as unsupported. Use the overall request timeout for a
+browser deadline; read timeout behavior remains available for stalled bodies.
+
 This is an intentional feature-level compatibility exception from upstream
 object_store 0.14.1, where `http-base` reached shared cloud dependencies that
 also enabled the object_store `tokio` feature. In this browser candidate,

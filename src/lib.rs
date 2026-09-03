@@ -636,6 +636,17 @@
 //! object_store's delayed retries. Browser writes, cloud-provider
 //! authentication, and provider-specific behavior are outside this profile.
 //!
+//! The default browser transport policy accepts direct HTTPS requests only.
+//! Because browser Fetch cannot expose a redirect destination before following
+//! it, strict HTTPS mode rejects every redirect before the next hop, including
+//! HTTPS-to-HTTPS redirects. Opting into `ClientOptions::with_allow_http(true)`
+//! also opts into Fetch's normal HTTP and redirect behavior.
+//!
+//! Fetch does not expose a portable connection-establishment boundary. The
+//! browser default therefore disables `connect_timeout`, and the built-in web
+//! connector rejects an explicitly configured connect timeout. Use the overall
+//! request timeout for a browser deadline; read timeouts remain supported.
+//!
 //! [rustls]: https://crates.io/crates/rustls/
 //!
 //! # Cryptography

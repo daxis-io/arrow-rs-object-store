@@ -17,6 +17,56 @@
 
 use std::time::Duration;
 
+#[cfg(all(feature = "web", target_arch = "wasm32", target_os = "unknown"))]
+pub(crate) struct BrowserSleep {
+    receiver: futures_channel::oneshot::Receiver<()>,
+    abort: futures_util::future::AbortHandle,
+}
+
+#[cfg(all(feature = "web", target_arch = "wasm32", target_os = "unknown"))]
+impl std::future::Future for BrowserSleep {
+    type Output = ();
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        match std::pin::Pin::new(&mut self.receiver).poll(cx) {
+            std::task::Poll::Ready(_) => std::task::Poll::Ready(()),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+#[cfg(all(feature = "web", target_arch = "wasm32", target_os = "unknown"))]
+impl Drop for BrowserSleep {
+    fn drop(&mut self) {
+        self.abort.abort();
+    }
+}
+
+#[cfg(all(feature = "web", target_arch = "wasm32", target_os = "unknown"))]
+pub(crate) fn browser_sleep(duration: Duration) -> BrowserSleep {
+    use futures_util::future::{AbortHandle, Abortable};
+
+    let (sender, receiver) = futures_channel::oneshot::channel();
+    let (abort, registration) = AbortHandle::new_pair();
+    wasm_bindgen_futures::spawn_local(async move {
+        let timer = async move {
+            let mut millis = duration.as_millis().max(1);
+            while millis != 0 {
+                let next = millis.min(i32::MAX as u128) as u32;
+                gloo_timers::future::TimeoutFuture::new(next).await;
+                millis -= u128::from(next);
+            }
+        };
+        if Abortable::new(timer, registration).await.is_ok() {
+            let _ = sender.send(());
+        }
+    });
+    BrowserSleep { receiver, abort }
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error(
     "delayed retry requires a native Tokio timer or the explicit browser `web` host capability"
@@ -89,17 +139,8 @@ impl RetryRuntime {
             }
             #[cfg(all(feature = "web", target_arch = "wasm32", target_os = "unknown"))]
             RuntimeInner::Web(_) => {
-                let (sender, receiver) = futures_channel::oneshot::channel();
-                wasm_bindgen_futures::spawn_local(async move {
-                    let mut millis = duration.as_millis().max(1);
-                    while millis != 0 {
-                        let next = millis.min(u32::MAX as u128) as u32;
-                        gloo_timers::future::TimeoutFuture::new(next).await;
-                        millis -= u128::from(next);
-                    }
-                    let _ = sender.send(());
-                });
-                receiver.await.map_err(|_| RetryRuntimeError)
+                browser_sleep(duration).await;
+                Ok(())
             }
             RuntimeInner::Unsupported => Err(RetryRuntimeError),
         }

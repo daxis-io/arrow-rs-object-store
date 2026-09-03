@@ -57,6 +57,13 @@ use http_body::{Body, SizeHint};
     not(all(target_arch = "wasm32", target_os = "unknown"))
 ))]
 use http_body_util::BodyExt;
+#[cfg(all(
+    feature = "reqwest",
+    feature = "web",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
+use js_sys::wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use std::error::Error;
 #[cfg(all(
     feature = "reqwest",
@@ -123,11 +130,43 @@ struct BrowserFetchError {
 enum BrowserTimeoutError {
     #[error("browser request exceeded the overall request timeout")]
     Overall,
-    #[error("browser request did not receive response headers before the connect timeout")]
-    Connect,
     #[error("browser response body made no progress before the read timeout")]
     Read,
 }
+
+#[derive(Debug, thiserror::Error)]
+#[cfg(all(
+    feature = "reqwest",
+    feature = "web",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
+enum BrowserPolicyError {
+    #[error("browser HTTP policy rejected URI scheme {0:?}")]
+    Scheme(Option<String>),
+    #[error("strict browser HTTPS policy rejected a redirect before following it")]
+    Redirect,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[cfg(all(
+    feature = "reqwest",
+    feature = "web",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
+#[error("{0}")]
+struct BrowserFetchPolicyInstallError(String);
+
+#[derive(Debug, thiserror::Error)]
+#[cfg(all(
+    feature = "reqwest",
+    feature = "web",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
+#[error("browser connect timeout is unsupported; use the overall request timeout instead")]
+struct BrowserConnectTimeoutUnsupported;
 
 #[derive(Debug)]
 #[cfg(all(
@@ -138,8 +177,8 @@ enum BrowserTimeoutError {
 ))]
 struct BrowserReqwestClient {
     client: reqwest::Client,
+    allow_http: bool,
     timeout: Option<Duration>,
-    connect_timeout: Option<Duration>,
     read_timeout: Option<Duration>,
 }
 
@@ -149,8 +188,186 @@ struct BrowserReqwestClient {
     target_arch = "wasm32",
     target_os = "unknown"
 ))]
-fn browser_timeout_millis(timeout: Duration) -> u32 {
-    timeout.as_millis().min(i32::MAX as u128) as u32
+const STRICT_FETCH_HEADER: &str = "x-object-store-web-transport-policy";
+
+#[cfg(all(
+    feature = "reqwest",
+    feature = "web",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
+const STRICT_FETCH_VALUE: &str = "strict-https-no-redirect";
+
+#[cfg(all(
+    feature = "reqwest",
+    feature = "web",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
+const STRICT_REDIRECT_SENTINEL: &str = "object_store::web::redirect_rejected";
+
+#[cfg(all(
+    feature = "reqwest",
+    feature = "web",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
+type StrictFetchClosure = Closure<dyn FnMut(JsValue, JsValue) -> js_sys::Promise>;
+
+#[cfg(all(
+    feature = "reqwest",
+    feature = "web",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
+thread_local! {
+    static STRICT_FETCH_WRAPPER: std::cell::RefCell<Option<StrictFetchClosure>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(
+    feature = "reqwest",
+    feature = "web",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
+fn rejected_promise(error: JsValue) -> js_sys::Promise {
+    js_sys::Promise::reject(&error)
+}
+
+#[cfg(all(
+    feature = "reqwest",
+    feature = "web",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
+fn call_fetch(
+    fetch: &js_sys::Function,
+    global: &JsValue,
+    input: &JsValue,
+    init: &JsValue,
+) -> js_sys::Promise {
+    match fetch
+        .call2(global, input, init)
+        .and_then(|value| value.dyn_into::<js_sys::Promise>())
+    {
+        Ok(promise) => promise,
+        Err(error) => rejected_promise(error),
+    }
+}
+
+#[cfg(all(
+    feature = "reqwest",
+    feature = "web",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
+fn strict_fetch_request(input: &JsValue) -> Result<Option<JsValue>, JsValue> {
+    let headers = js_sys::Reflect::get(input, &JsValue::from_str("headers"))?;
+    if headers.is_undefined() {
+        return Ok(None);
+    }
+    let get = js_sys::Reflect::get(&headers, &JsValue::from_str("get"))?
+        .dyn_into::<js_sys::Function>()?;
+    let value = get.call1(&headers, &JsValue::from_str(STRICT_FETCH_HEADER))?;
+    if value.as_string().as_deref() != Some(STRICT_FETCH_VALUE) {
+        return Ok(None);
+    }
+
+    let global = js_sys::global();
+    let headers_constructor = js_sys::Reflect::get(&global, &JsValue::from_str("Headers"))?
+        .dyn_into::<js_sys::Function>()?;
+    let copied_headers =
+        js_sys::Reflect::construct(&headers_constructor, &js_sys::Array::of1(&headers))?;
+    let delete = js_sys::Reflect::get(&copied_headers, &JsValue::from_str("delete"))?
+        .dyn_into::<js_sys::Function>()?;
+    delete.call1(&copied_headers, &JsValue::from_str(STRICT_FETCH_HEADER))?;
+
+    let request_init = js_sys::Object::new();
+    js_sys::Reflect::set(
+        &request_init,
+        &JsValue::from_str("headers"),
+        &copied_headers,
+    )?;
+    js_sys::Reflect::set(
+        &request_init,
+        &JsValue::from_str("redirect"),
+        &JsValue::from_str("manual"),
+    )?;
+    let request_constructor = js_sys::Reflect::get(&global, &JsValue::from_str("Request"))?
+        .dyn_into::<js_sys::Function>()?;
+    let args = js_sys::Array::new();
+    args.push(input);
+    args.push(&request_init);
+    js_sys::Reflect::construct(&request_constructor, &args).map(Some)
+}
+
+#[cfg(all(
+    feature = "reqwest",
+    feature = "web",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
+fn install_strict_fetch_wrapper() -> Result<(), BrowserFetchPolicyInstallError> {
+    // reqwest's WASM client currently exposes no Fetch redirect-mode setting.
+    // Install one marker-scoped wrapper around the host Fetch function so only
+    // strict object_store requests are cloned with `redirect: "manual"`. The
+    // marker is removed before dispatch and all unmarked Fetch calls preserve
+    // their original input and init arguments.
+    STRICT_FETCH_WRAPPER.with(|installed| {
+        if installed.borrow().is_some() {
+            return Ok(());
+        }
+
+        let global = js_sys::global();
+        let original = js_sys::Reflect::get(&global, &JsValue::from_str("fetch"))
+            .and_then(|value| value.dyn_into::<js_sys::Function>())
+            .map_err(|error| {
+                BrowserFetchPolicyInstallError(format!(
+                    "browser global Fetch is unavailable: {error:?}"
+                ))
+            })?;
+        let wrapper_global = global.clone();
+        let wrapper_fetch = original.clone();
+        let wrapper = Closure::wrap(Box::new(move |input: JsValue, init: JsValue| {
+            let request = match strict_fetch_request(&input) {
+                Ok(Some(request)) => request,
+                Ok(None) => return call_fetch(&wrapper_fetch, &wrapper_global, &input, &init),
+                Err(error) => return rejected_promise(error),
+            };
+            let promise = call_fetch(
+                &wrapper_fetch,
+                &wrapper_global,
+                &request,
+                &JsValue::UNDEFINED,
+            );
+            wasm_bindgen_futures::future_to_promise(async move {
+                match wasm_bindgen_futures::JsFuture::from(promise).await {
+                    Ok(response) => {
+                        let response_type =
+                            js_sys::Reflect::get(&response, &JsValue::from_str("type"))?;
+                        if response_type.as_string().as_deref() == Some("opaqueredirect") {
+                            Err(JsValue::from_str(STRICT_REDIRECT_SENTINEL))
+                        } else {
+                            Ok(response)
+                        }
+                    }
+                    Err(error) => Err(error),
+                }
+            })
+        })
+            as Box<dyn FnMut(JsValue, JsValue) -> js_sys::Promise>);
+
+        js_sys::Reflect::set(&global, &JsValue::from_str("fetch"), wrapper.as_ref()).map_err(
+            |error| {
+                BrowserFetchPolicyInstallError(format!(
+                    "failed to install strict browser Fetch policy: {error:?}"
+                ))
+            },
+        )?;
+        *installed.borrow_mut() = Some(wrapper);
+        Ok(())
+    })
 }
 
 #[cfg(all(
@@ -289,6 +506,10 @@ pub enum HttpErrorKind {
     ///
     /// Will not be automatically retried
     OpaqueTransport,
+    /// A deterministic browser transport policy rejected the request
+    ///
+    /// Will not be automatically retried
+    Policy,
 }
 
 impl HttpError {
@@ -310,6 +531,18 @@ impl HttpError {
     pub(crate) fn reqwest(e: reqwest::Error) -> Self {
         #[cfg(all(feature = "web", target_arch = "wasm32", target_os = "unknown"))]
         {
+            let mut source = Some(&e as &(dyn Error + 'static));
+            let mut redirect_rejected = false;
+            while let Some(error) = source {
+                if error.to_string().contains(STRICT_REDIRECT_SENTINEL) {
+                    redirect_rejected = true;
+                    break;
+                }
+                source = error.source();
+            }
+            if redirect_rejected {
+                return Self::new(HttpErrorKind::Policy, BrowserPolicyError::Redirect);
+            }
             let kind = if e.is_timeout() {
                 HttpErrorKind::Timeout
             } else {
@@ -497,11 +730,24 @@ impl HttpService for BrowserReqwestClient {
         use futures_channel::{mpsc, oneshot};
         use futures_util::future::{Abortable, Either, select};
         use futures_util::{SinkExt, StreamExt, TryStreamExt};
-        use gloo_timers::future::TimeoutFuture;
         use http_body_util::{Empty, StreamBody};
         use wasm_bindgen_futures::spawn_local;
 
-        let (parts, body) = req.into_parts();
+        let (mut parts, body) = req.into_parts();
+        let scheme = parts.uri.scheme_str();
+        let allowed = scheme == Some("https") || (self.allow_http && scheme == Some("http"));
+        if !allowed {
+            return Err(HttpError::new(
+                HttpErrorKind::Policy,
+                BrowserPolicyError::Scheme(scheme.map(ToOwned::to_owned)),
+            ));
+        }
+        if !self.allow_http {
+            parts.headers.insert(
+                http::header::HeaderName::from_static(STRICT_FETCH_HEADER),
+                http::HeaderValue::from_static(STRICT_FETCH_VALUE),
+            );
+        }
         let url = parts.uri.to_string().parse().unwrap();
         let mut req = reqwest::Request::new(parts.method, url);
         *req.headers_mut() = parts.headers;
@@ -514,20 +760,14 @@ impl HttpService for BrowserReqwestClient {
         let res_fut = self.client.execute(req);
         let request_started = web_time::Instant::now();
         let timeout = self.timeout;
-        let connect_timeout = self.connect_timeout;
         let read_timeout = self.read_timeout;
 
         spawn_local(async move {
             let bridge = async move {
-                let response = match browser_phase_timeout(
-                    request_started,
-                    timeout,
-                    connect_timeout.map(|timeout| (timeout, BrowserTimeoutError::Connect)),
-                ) {
+                let response = match browser_phase_timeout(request_started, timeout, None) {
                     Some((timeout, timeout_error)) => {
                         let request = Box::pin(res_fut);
-                        let deadline =
-                            Box::pin(TimeoutFuture::new(browser_timeout_millis(timeout)));
+                        let deadline = Box::pin(crate::client::runtime::browser_sleep(timeout));
                         match select(request, deadline).await {
                             Either::Left((response, _)) => response.map_err(HttpError::reqwest),
                             Either::Right(((), _)) => {
@@ -559,9 +799,8 @@ impl HttpService for BrowserReqwestClient {
                             ) {
                                 Some((timeout, timeout_error)) => {
                                     let chunk = Box::pin(stream.next());
-                                    let deadline = Box::pin(TimeoutFuture::new(
-                                        browser_timeout_millis(timeout),
-                                    ));
+                                    let deadline =
+                                        Box::pin(crate::client::runtime::browser_sleep(timeout));
                                     match select(chunk, deadline).await {
                                         Either::Left((chunk, _)) => chunk,
                                         Either::Right(((), _)) => {
@@ -637,14 +876,19 @@ impl HttpConnector for ReqwestConnector {
     fn connect(&self, options: &ClientOptions) -> crate::Result<HttpClient> {
         #[cfg(all(feature = "web", target_arch = "wasm32", target_os = "unknown"))]
         {
+            if options.connect_timeout.is_some() {
+                return Err(crate::Error::NotSupported {
+                    source: Box::new(BrowserConnectTimeoutUnsupported),
+                });
+            }
+            install_strict_fetch_wrapper().map_err(|source| crate::Error::Generic {
+                store: "HTTP",
+                source: Box::new(source),
+            })?;
             let client = BrowserReqwestClient {
                 client: options.client()?,
+                allow_http: options.allow_http.get()?,
                 timeout: options.timeout.as_ref().map(|x| x.get()).transpose()?,
-                connect_timeout: options
-                    .connect_timeout
-                    .as_ref()
-                    .map(|x| x.get())
-                    .transpose()?,
                 read_timeout: options.read_timeout.as_ref().map(|x| x.get()).transpose()?,
             };
             Ok(HttpClient::new(client))

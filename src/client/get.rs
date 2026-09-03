@@ -127,6 +127,10 @@ pub(crate) struct IfRange(pub(crate) String);
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum GetResponseError {
+    /// A request without `Range` received `206 Partial Content`.
+    #[error("received partial response for request without a range")]
+    UnsolicitedPartialResponse,
+
     /// A range request did not receive `206 Partial Content`.
     #[error("range request received non-partial HTTP status {status}")]
     NonPartialResponse {
@@ -517,6 +521,9 @@ fn get_range_meta_with_policy(
     response: &http::response::Parts,
     require_identity_encoding: bool,
 ) -> Result<(Range<u64>, ObjectMeta), GetMetadataError> {
+    if range.is_none() && response.status == StatusCode::PARTIAL_CONTENT {
+        return Err(GetResponseError::UnsolicitedPartialResponse.into());
+    }
     if require_identity_encoding {
         validate_identity_encoding(&response.headers)?;
     }
@@ -1319,6 +1326,29 @@ mod tests {
         let (range, meta) = get_range_meta(CFG, &path, None, &resp).unwrap();
         assert_eq!(meta.size, 12);
         assert_eq!(range, 0..12);
+
+        for content_range in [
+            None,
+            Some("bytes 5-9/10"),
+            Some("bytes 0-9/10"),
+            Some("bad"),
+        ] {
+            let resp = make_response(
+                if content_range == Some("bytes 5-9/10") {
+                    5
+                } else {
+                    10
+                },
+                StatusCode::PARTIAL_CONTENT,
+                content_range,
+                None,
+            );
+            let err = get_range_meta(CFG, &path, None, &resp).unwrap_err();
+            assert!(matches!(
+                metadata_response_error(&err),
+                GetResponseError::UnsolicitedPartialResponse
+            ));
+        }
 
         let get_range = GetRange::from(2..3);
 
