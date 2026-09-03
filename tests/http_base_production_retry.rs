@@ -66,10 +66,11 @@ impl HttpConnector for RecordingConnector {
 
 fn retry(max_retries: usize) -> RetryConfig {
     RetryConfig {
+        // Exercise delayed retry using a non-degenerate jitter interval.
         backoff: BackoffConfig {
             init_backoff: Duration::from_millis(10),
-            max_backoff: Duration::from_millis(10),
-            base: 1.,
+            max_backoff: Duration::from_millis(20),
+            base: 2.0,
         },
         max_retries,
         retry_timeout: Duration::from_secs(1),
