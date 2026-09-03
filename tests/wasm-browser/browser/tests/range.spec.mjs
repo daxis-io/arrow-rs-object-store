@@ -70,6 +70,7 @@ async function run(page, caseName, beforeCase) {
                 "fetch-install-readback-mismatch",
                 "fetch-ownership-loss",
                 "strict-owned-multiple",
+                "install-strict-fetch",
                 "allow-http-redirect",
               ].includes(caseName)
             ? tlsBase
@@ -150,6 +151,61 @@ async function restoreFetch(page) {
 
 async function fetchInvocations(page) {
   return page.evaluate(() => globalThis.__objectStoreFetchMetrics?.invocations ?? 0);
+}
+
+async function installCapturedFetch(page) {
+  await page.evaluate(() => {
+    const fetchDescriptor = Object.getOwnPropertyDescriptor(globalThis, "fetch");
+    const requestHeadersDescriptor = Object.getOwnPropertyDescriptor(Request.prototype, "headers");
+    const headersGetDescriptor = Object.getOwnPropertyDescriptor(Headers.prototype, "get");
+    const originalFetch = globalThis.fetch;
+    const calls = [];
+    const receivers = [];
+    const strictInputs = [];
+    const requestForHeaders = new WeakMap();
+
+    Object.defineProperty(Request.prototype, "headers", {
+      ...requestHeadersDescriptor,
+      get() {
+        const headers = Reflect.apply(requestHeadersDescriptor.get, this, []);
+        requestForHeaders.set(headers, this);
+        return headers;
+      },
+    });
+    Object.defineProperty(Headers.prototype, "get", {
+      ...headersGetDescriptor,
+      value(name) {
+        const value = Reflect.apply(headersGetDescriptor.value, this, [name]);
+        if (String(name).toLowerCase() === "x-object-store-web-transport-policy") {
+          const request = requestForHeaders.get(this);
+          strictInputs.push({
+            brandedRequest: request instanceof Request,
+            marker: value,
+          });
+        }
+        return value;
+      },
+    });
+
+    globalThis.fetch = function (...args) {
+      calls.push(args);
+      receivers.push(this);
+      return Reflect.apply(originalFetch, globalThis, args);
+    };
+    globalThis.__objectStoreAmbientFetch = {
+      calls,
+      receivers,
+      strictInputs,
+      clearCalls: () => {
+        calls.length = 0;
+      },
+    };
+    globalThis.__restoreObjectStoreAmbientFetch = () => {
+      Object.defineProperty(globalThis, "fetch", fetchDescriptor);
+      Object.defineProperty(Request.prototype, "headers", requestHeadersDescriptor);
+      Object.defineProperty(Headers.prototype, "get", headersGetDescriptor);
+    };
+  });
 }
 
 async function timerMetrics(page) {
@@ -369,6 +425,202 @@ test("owned strict Fetch validates every request", async ({ page }) => {
   const observed = await state("redirect-https");
   expect(observed.requests).toHaveLength(1);
   expect(observed.destinationRequests).toBe(0);
+});
+
+test("owned strict Fetch transparently preserves ambient Fetch inputs", async ({ page }) => {
+  const ambientCases = [
+    "ambient-string",
+    "ambient-string-absolute",
+    "ambient-string-undefined",
+    "ambient-url",
+    "ambient-request",
+    "ambient-request-init",
+    "ambient-stringifiable",
+  ];
+  await Promise.all([
+    reset("strict-direct-https"),
+    reset("redirect-https"),
+    ...ambientCases.map(reset),
+  ]);
+
+  try {
+    expect(await run(page, "install-strict-fetch", installCapturedFetch)).toBe(
+      "installed:strict-fetch",
+    );
+
+    const setup = await page.evaluate(() => ({
+      calls: globalThis.__objectStoreAmbientFetch.calls.map((args) => ({
+        brandedRequest: args[0] instanceof Request,
+        redirect: args[0]?.redirect,
+        marker: args[0]?.headers?.get("x-object-store-web-transport-policy") ?? null,
+      })),
+      strictInputs: globalThis.__objectStoreAmbientFetch.strictInputs,
+    }));
+    expect(setup.strictInputs).toContainEqual({
+      brandedRequest: true,
+      marker: "strict-https-no-redirect",
+    });
+    expect(setup.calls).toContainEqual({
+      brandedRequest: true,
+      redirect: "manual",
+      marker: null,
+    });
+
+    const ambient = await page.evaluate(async ({ dataBase }) => {
+      const metrics = globalThis.__objectStoreAmbientFetch;
+      metrics.clearCalls();
+      const results = [];
+
+      const relative = "/ambient-string";
+      results.push(await (await fetch(relative)).text());
+      const relativeCall = metrics.calls.at(-1);
+
+      const absolute = `${dataBase}/ambient-string-absolute`;
+      results.push(await (await fetch(absolute)).text());
+      const absoluteCall = metrics.calls.at(-1);
+
+      const explicitUndefined = `${dataBase}/ambient-string-undefined`;
+      results.push(await (await fetch(explicitUndefined, undefined)).text());
+      const explicitUndefinedCall = metrics.calls.at(-1);
+
+      const url = new URL("/ambient-url", dataBase);
+      results.push(await (await fetch(url)).text());
+      const urlCall = metrics.calls.at(-1);
+
+      const request = new Request(`${dataBase}/ambient-request`, {
+        headers: { "x-ambient": "preserve-me" },
+      });
+      results.push(await (await fetch(request)).text());
+      const requestCall = metrics.calls.at(-1);
+
+      const requestWithInit = new Request(`${dataBase}/ambient-request-init`, {
+        headers: { "x-ambient": "request-value" },
+      });
+      const init = {
+        headers: { "x-ambient-override": "init-value" },
+      };
+      results.push(await (await fetch(requestWithInit, init)).text());
+      const requestWithInitCall = metrics.calls.at(-1);
+
+      let headersGetterCalls = 0;
+      const stringifiable = {
+        toString() {
+          return `${dataBase}/ambient-stringifiable`;
+        },
+        get headers() {
+          headersGetterCalls += 1;
+          throw new Error("strict wrapper must not read this getter");
+        },
+      };
+      results.push(await (await fetch(stringifiable)).text());
+      const stringifiableCall = metrics.calls.at(-1);
+
+      return {
+        results,
+        identities: {
+          relative: relativeCall[0] === relative,
+          absolute: absoluteCall[0] === absolute,
+          explicitUndefined:
+            explicitUndefinedCall[0] === explicitUndefined &&
+            explicitUndefinedCall[1] === undefined,
+          url: urlCall[0] === url,
+          request: requestCall[0] === request,
+          requestWithInit:
+            requestWithInitCall[0] === requestWithInit && requestWithInitCall[1] === init,
+          stringifiable: stringifiableCall[0] === stringifiable,
+        },
+        explicitUndefinedArity: explicitUndefinedCall.length,
+        requestWithInitArity: requestWithInitCall.length,
+        requestHeader: request.headers.get("x-ambient"),
+        requestBodyUsed: request.bodyUsed,
+        requestWithInitHeader: requestWithInit.headers.get("x-ambient"),
+        headersGetterCalls,
+        globalReceivers: metrics.receivers.every((receiver) => receiver === globalThis),
+      };
+    }, { dataBase });
+
+    expect(ambient.results).toEqual(ambientCases.map((name) => `ambient:${name}`));
+    expect(ambient.identities).toEqual({
+      relative: true,
+      absolute: true,
+      explicitUndefined: true,
+      url: true,
+      request: true,
+      requestWithInit: true,
+      stringifiable: true,
+    });
+    expect(ambient.explicitUndefinedArity).toBe(2);
+    expect(ambient.requestWithInitArity).toBe(2);
+    expect(ambient.requestHeader).toBe("preserve-me");
+    expect(ambient.requestBodyUsed).toBe(false);
+    expect(ambient.requestWithInitHeader).toBe("request-value");
+    expect(ambient.headersGetterCalls).toBe(0);
+    expect(ambient.globalReceivers).toBe(true);
+
+    for (const caseName of ambientCases) {
+      const observed = await state(caseName);
+      expect(observed.requests).toHaveLength(1);
+    }
+    expect((await state("ambient-request")).requests[0]).toMatchObject({
+      ambient: "preserve-me",
+      override: null,
+    });
+    expect((await state("ambient-request-init")).requests[0]).toMatchObject({
+      ambient: null,
+      override: "init-value",
+    });
+
+    expect(await page.evaluate(
+      ({ base }) => window.runObjectStoreCase(base, "redirect-https"),
+      { base: tlsBase },
+    )).toBe("policy:redirect-https");
+    const strict = await state("redirect-https");
+    expect(strict.requests).toHaveLength(1);
+    expect(strict.destinationRequests).toBe(0);
+  } finally {
+    await page.evaluate(() => globalThis.__restoreObjectStoreAmbientFetch?.());
+  }
+});
+
+test("owned strict Fetch preserves ambient native rejection behavior", async ({ page }) => {
+  await reset("strict-direct-https");
+  try {
+    expect(await run(page, "install-strict-fetch", installCapturedFetch)).toBe(
+      "installed:strict-fetch",
+    );
+    const errors = await page.evaluate(async () => {
+      const capture = async (operation) => {
+        try {
+          await operation();
+          return { rejected: false };
+        } catch (error) {
+          return {
+            rejected: true,
+            name: error?.name ?? null,
+            message: String(error),
+          };
+        }
+      };
+
+      const usedBody = new Request("/ambient-unused", { method: "POST", body: "used" });
+      await usedBody.text();
+      const controller = new AbortController();
+      controller.abort();
+      return {
+        invalid: await capture(() => fetch("http://[")),
+        usedBody: await capture(() => fetch(usedBody)),
+        aborted: await capture(() =>
+          fetch(new Request("/ambient-aborted", { signal: controller.signal })),
+        ),
+      };
+    });
+    for (const error of Object.values(errors)) {
+      expect(error.rejected).toBe(true);
+      expect(error.message).not.toContain("strict browser Fetch redirect-policy enforcement");
+    }
+  } finally {
+    await page.evaluate(() => globalThis.__restoreObjectStoreAmbientFetch?.());
+  }
 });
 
 test("allow_http=true retains Fetch redirect behavior", async ({ page }) => {

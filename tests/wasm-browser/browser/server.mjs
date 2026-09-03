@@ -111,6 +111,25 @@ const dataServer = http.createServer(async (request, response) => {
     response.end(body);
     return;
   }
+  if (name.startsWith("ambient-")) {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = Buffer.concat(chunks);
+    state.requests.push({
+      method: request.method,
+      ambient: request.headers["x-ambient"] ?? null,
+      override: request.headers["x-ambient-override"] ?? null,
+      body: body.toString(),
+    });
+    const responseBody = `ambient:${name}`;
+    response.writeHead(200, {
+      ...cors,
+      "Content-Type": "text/plain",
+      "Content-Length": String(Buffer.byteLength(responseBody)),
+    });
+    response.end(responseBody);
+    return;
+  }
   if (request.method !== "GET") {
     response.writeHead(405, { ...cors, "Content-Length": "0" });
     response.end();

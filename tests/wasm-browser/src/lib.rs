@@ -292,6 +292,24 @@ async fn strict_fetch_positive_controls(base_url: &str) -> Result<String, JsValu
     Ok("policy:strict-owned-multiple".into())
 }
 
+async fn install_strict_fetch(base_url: &str) -> Result<String, JsValue> {
+    let store = strict_store(base_url, 20).map_err(js_error)?;
+    let bytes = store
+        .get(&Path::from("strict-direct-https"))
+        .await
+        .map_err(js_error)?
+        .bytes()
+        .await
+        .map_err(js_error)?;
+    if bytes.as_ref() == b"helloworld" {
+        Ok("installed:strict-fetch".into())
+    } else {
+        Err(js_error(format!(
+            "wrong strict Fetch installation bytes: {bytes:?}"
+        )))
+    }
+}
+
 async fn expect_strict_fetch_ownership_loss(base_url: &str) -> Result<String, JsValue> {
     let store = strict_store(base_url, 20).map_err(js_error)?;
     let bytes = store
@@ -542,6 +560,7 @@ pub async fn run_case(base_url: String, case: String) -> Result<String, JsValue>
         }
         "fetch-ownership-loss" => expect_strict_fetch_ownership_loss(&base_url).await,
         "strict-owned-multiple" => strict_fetch_positive_controls(&base_url).await,
+        "install-strict-fetch" => install_strict_fetch(&base_url).await,
         "allow-http" => allow_http_succeeds(&base_url).await,
         "allow-http-redirect" => allow_http_redirect_succeeds(&base_url).await,
         "explicit-connect-timeout" => explicit_connect_timeout_is_unsupported(&base_url),

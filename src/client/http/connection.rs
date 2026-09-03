@@ -283,10 +283,27 @@ fn call_fetch(
     target_os = "unknown"
 ))]
 fn strict_fetch_request(input: &JsValue) -> Result<Option<JsValue>, JsValue> {
-    let headers = js_sys::Reflect::get(input, &JsValue::from_str("headers"))?;
-    if headers.is_undefined() {
+    // Fetch also accepts strings and stringifiable objects. Only inspect an
+    // actual Request so every ambient input remains owned by native Fetch.
+    // Calling Request[Symbol.hasInstance] is equivalent to the generated Web
+    // API `instanceof Request` check without adding another direct dependency.
+    let global = js_sys::global();
+    let request_constructor = js_sys::Reflect::get(&global, &JsValue::from_str("Request"))?
+        .dyn_into::<js_sys::Function>()?;
+    let has_instance = js_sys::Reflect::get(
+        request_constructor.as_ref(),
+        js_sys::Symbol::has_instance().as_ref(),
+    )?
+    .dyn_into::<js_sys::Function>()?;
+    if has_instance
+        .call1(request_constructor.as_ref(), input)?
+        .as_bool()
+        != Some(true)
+    {
         return Ok(None);
     }
+
+    let headers = js_sys::Reflect::get(input, &JsValue::from_str("headers"))?;
     let get = js_sys::Reflect::get(&headers, &JsValue::from_str("get"))?
         .dyn_into::<js_sys::Function>()?;
     let value = get.call1(&headers, &JsValue::from_str(STRICT_FETCH_HEADER))?;
@@ -294,7 +311,6 @@ fn strict_fetch_request(input: &JsValue) -> Result<Option<JsValue>, JsValue> {
         return Ok(None);
     }
 
-    let global = js_sys::global();
     let headers_constructor = js_sys::Reflect::get(&global, &JsValue::from_str("Headers"))?
         .dyn_into::<js_sys::Function>()?;
     let copied_headers =
@@ -314,8 +330,6 @@ fn strict_fetch_request(input: &JsValue) -> Result<Option<JsValue>, JsValue> {
         &JsValue::from_str("redirect"),
         &JsValue::from_str("manual"),
     )?;
-    let request_constructor = js_sys::Reflect::get(&global, &JsValue::from_str("Request"))?
-        .dyn_into::<js_sys::Function>()?;
     let args = js_sys::Array::new();
     args.push(input);
     args.push(&request_init);
