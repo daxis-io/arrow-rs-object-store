@@ -424,6 +424,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "fs")]
     fn test_url_spaces() {
         let url = Url::parse("file:///my file with spaces").unwrap();
         assert_eq!(url.path(), "/my%20file%20with%20spaces");

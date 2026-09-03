@@ -606,22 +606,6 @@ impl HttpService for BrowserReqwestClient {
     }
 }
 
-#[cfg(test)]
-mod cancellation_tests {
-    use super::*;
-    use futures_util::future::{Abortable, pending};
-
-    #[test]
-    fn dropping_guard_aborts_owned_task() {
-        let (handle, registration) = AbortHandle::new_pair();
-        let guard = AbortOnDrop(handle);
-        drop(guard);
-
-        let result = futures_executor::block_on(Abortable::new(pending::<()>(), registration));
-        assert!(result.is_err());
-    }
-}
-
 /// A factory for [`HttpClient`]
 pub trait HttpConnector: std::fmt::Debug + Send + Sync + 'static {
     /// Create a new [`HttpClient`] with the provided [`ClientOptions`]
@@ -782,5 +766,21 @@ pub(crate) fn http_connector(
     match custom {
         Some(x) => Ok(x),
         None => Ok(Arc::new(ReqwestConnector {})),
+    }
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+    use futures_util::future::{Abortable, pending};
+
+    #[test]
+    fn dropping_guard_aborts_owned_task() {
+        let (handle, registration) = AbortHandle::new_pair();
+        let guard = AbortOnDrop(handle);
+        drop(guard);
+
+        let result = futures_executor::block_on(Abortable::new(pending::<()>(), registration));
+        assert!(result.is_err());
     }
 }

@@ -296,7 +296,7 @@ impl HttpBuilder {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "reqwest"))]
 mod tests {
     use crate::integration::*;
     use crate::tests::*;

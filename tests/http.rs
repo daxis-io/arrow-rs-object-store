@@ -17,10 +17,15 @@
 
 //! Tests the HTTP store implementation
 
-#[cfg(feature = "http-base")]
+#[cfg(all(feature = "http-base", feature = "reqwest"))]
 use object_store::{GetOptions, GetRange, ObjectStore, http::HttpBuilder, path::Path};
 
-#[cfg(all(feature = "http-base", target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(all(
+    feature = "http-base",
+    feature = "reqwest",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
 use wasm_bindgen_test::*;
 
 /// Tests that even when reqwest has the `gzip` feature enabled, the HTTP store
@@ -46,7 +51,12 @@ async fn test_http_store_gzip() {
         .unwrap();
 }
 
-#[cfg(all(feature = "http-base", target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(all(
+    feature = "http-base",
+    feature = "reqwest",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
 #[wasm_bindgen_test]
 async fn basic_wasm_get() {
     let http_store = HttpBuilder::new()

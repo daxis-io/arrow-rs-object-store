@@ -242,7 +242,7 @@ impl WriteMultipart {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tokio"))]
 mod tests {
     use std::sync::Arc;
     use std::time::Duration;

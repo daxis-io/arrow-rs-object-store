@@ -37,10 +37,10 @@ pub(crate) enum RequestBuilderError {
     SerdeJson(#[from] serde_json::Error),
 
     #[cfg(any(
-        test,
         feature = "aws-base",
         feature = "gcp-base",
-        feature = "azure-base"
+        feature = "azure-base",
+        all(test, feature = "reqwest")
     ))]
     #[error("URL serialization error")]
     SerdeUrl(#[from] serde_urlencoded::ser::Error),
@@ -205,10 +205,10 @@ impl HttpRequestBuilder {
     }
 
     #[cfg(any(
-        test,
         feature = "aws-base",
         feature = "gcp-base",
-        feature = "azure-base"
+        feature = "azure-base",
+        all(test, feature = "reqwest")
     ))]
     pub(crate) fn query<T: serde::Serialize + ?Sized>(mut self, query: &T) -> Self {
         let mut error = None;
@@ -356,6 +356,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "reqwest")]
     fn assert_request_uri(builder: HttpRequestBuilder, expected: &str) {
         assert_eq!(builder.into_parts().1.unwrap().uri().to_string(), expected)
     }

@@ -1518,7 +1518,12 @@ mod tests {
         );
     }
 }
-#[cfg(all(test, feature = "http-base", not(target_arch = "wasm32")))]
+#[cfg(all(
+    test,
+    feature = "http-base",
+    feature = "reqwest",
+    not(target_arch = "wasm32")
+))]
 mod http_tests {
     use crate::client::mock_server::MockServer;
     use crate::client::{GetResponseError, HttpError, HttpErrorKind, HttpResponseBody};

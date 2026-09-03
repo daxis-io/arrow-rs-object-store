@@ -173,6 +173,8 @@
 //! remote storage or files in the local filesystem:
 //!
 //! ```ignore-wasm32
+//! # #[cfg(feature = "fs")]
+//! # fn docs_fs() {
 //! # use object_store::local::LocalFileSystem;
 //! # use std::sync::Arc;
 //! # use object_store::{path::Path, ObjectStore};
@@ -200,6 +202,7 @@
 //!     println!("Name: {}, size: {}", meta.location, meta.size);
 //! }
 //! # }
+//! # }
 //! ```
 //!
 //! Which will print out something like the following:
@@ -217,6 +220,8 @@
 //! from remote storage or files in the local filesystem as a stream.
 //!
 //! ```ignore-wasm32
+//! # #[cfg(feature = "fs")]
+//! # fn docs_fs() {
 //! # use futures_util::TryStreamExt;
 //! # use object_store::local::LocalFileSystem;
 //! # use std::sync::Arc;
@@ -257,6 +262,7 @@
 //!
 //! println!("Num zeros in {} is {}", path, num_zeros);
 //! # }
+//! # }
 //! ```
 //!
 //! # Put Object
@@ -264,6 +270,8 @@
 //! Use the [`ObjectStoreExt::put`] method to atomically write data.
 //!
 //! ```ignore-wasm32
+//! # #[cfg(feature = "fs")]
+//! # fn docs_fs() {
 //! # use object_store::local::LocalFileSystem;
 //! # use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 //! # use std::sync::Arc;
@@ -278,6 +286,7 @@
 //! let payload = PutPayload::from_static(b"hello");
 //! object_store.put(&path, payload).await.unwrap();
 //! # }
+//! # }
 //! ```
 //!
 //! # Multipart Upload
@@ -286,6 +295,8 @@
 //! amount of data
 //!
 //! ```ignore-wasm32
+//! # #[cfg(feature = "fs")]
+//! # fn docs_fs() {
 //! # use object_store::local::LocalFileSystem;
 //! # use object_store::{ObjectStore, ObjectStoreExt, WriteMultipart};
 //! # use std::sync::Arc;
@@ -304,6 +315,7 @@
 //! write.write(b"hello");
 //! write.finish().await.unwrap();
 //! # }
+//! # }
 //! ```
 //!
 //! # Vectored Read
@@ -315,6 +327,8 @@
 //! automatically coalesce adjacent ranges into an appropriate number of parallel requests.
 //!
 //! ```ignore-wasm32
+//! # #[cfg(feature = "fs")]
+//! # fn docs_fs() {
 //! # use object_store::local::LocalFileSystem;
 //! # use object_store::ObjectStore;
 //! # use std::sync::Arc;
@@ -332,11 +346,14 @@
 //! assert_eq!(ranges.len(), 3);
 //! assert_eq!(ranges[0].len(), 10);
 //! # }
+//! # }
 //! ```
 //!
 //! To retrieve ranges from a versioned object, use [`ObjectStore::get_opts`] by specifying the range in the [`GetOptions`].
 //!
 //! ```ignore-wasm32
+//! # #[cfg(feature = "fs")]
+//! # fn docs_fs() {
 //! # use object_store::local::LocalFileSystem;
 //! # use object_store::ObjectStore;
 //! # use object_store::GetOptions;
@@ -358,6 +375,7 @@
 //!     // Do something with the data
 //! }
 //! # }
+//! # }
 //! ``````
 //!
 //! # Vectored Write
@@ -373,6 +391,8 @@
 //! encapsulates this approach
 //!
 //! ```ignore-wasm32
+//! # #[cfg(feature = "fs")]
+//! # fn docs_fs() {
 //! # use object_store::local::LocalFileSystem;
 //! # use object_store::{ObjectStore, ObjectStoreExt, PutPayloadMut};
 //! # use std::sync::Arc;
@@ -399,6 +419,7 @@
 //! assert_eq!(payload.as_ref()[2].len(), 6144);
 //!
 //! object_store.put(&path, payload).await.unwrap();
+//! # }
 //! # }
 //! ```
 //!
@@ -959,6 +980,8 @@ pub trait ObjectStore: std::fmt::Display + Send + Sync + Debug + 'static {
     /// Versioned object stores will return the specified object version, if it exists.
     ///
     /// ```ignore-wasm32
+    /// # #[cfg(feature = "fs")]
+    /// # fn docs_fs() {
     /// # use object_store::local::LocalFileSystem;
     /// # use tempfile::tempdir;
     /// # use object_store::{path::Path, ObjectStore, ObjectStoreExt, GetOptions};
@@ -1011,11 +1034,14 @@ pub trait ObjectStore: std::fmt::Display + Send + Sync + Debug + 'static {
     ///         Err(e) => println!("On a non-versioned object store, getting an invalid ETag ('wrong-etag') results in an error as expected: {}", e),
     ///     }
     /// }
+    /// # }
     /// ```
     ///
     /// To retrieve a range of bytes from a versioned object, specify the range in the [`GetOptions`] supplied to this method.
     ///
     /// ```ignore-wasm32
+    /// # #[cfg(feature = "fs")]
+    /// # fn docs_fs() {
     /// # use object_store::local::LocalFileSystem;
     /// # use tempfile::tempdir;
     /// # use object_store::{path::Path, ObjectStore, ObjectStoreExt, GetOptions};
@@ -1069,6 +1095,7 @@ pub trait ObjectStore: std::fmt::Display + Send + Sync + Debug + 'static {
     ///         Err(e) => println!("On a non-versioned object store, getting an invalid ETag ('wrong-etag') results in an error as expected: {}", e),
     ///     }
     /// }
+    /// # }
     /// ```
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult>;
 
@@ -1117,6 +1144,8 @@ pub trait ObjectStore: std::fmt::Display + Send + Sync + Debug + 'static {
     /// return Ok. If it is an error, it will be [`Error::NotFound`].
     ///
     /// ```ignore-wasm32
+    /// # #[cfg(feature = "fs")]
+    /// # fn docs_fs() {
     /// # use futures_util::{StreamExt, TryStreamExt};
     /// # use object_store::local::LocalFileSystem;
     /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
@@ -1139,6 +1168,7 @@ pub trait ObjectStore: std::fmt::Display + Send + Sync + Debug + 'static {
     /// # }
     /// # let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
     /// # rt.block_on(example()).unwrap();
+    /// # }
     /// ```
     ///
     /// Note: Before version 0.13, `delete_stream` has a default implementation
@@ -1425,6 +1455,8 @@ pub trait ObjectStoreExt: ObjectStore {
     /// This example uses a basic local filesystem object store to get an object.
     ///
     /// ```ignore-wasm32
+    /// # #[cfg(feature = "fs")]
+    /// # fn docs_fs() {
     /// # use object_store::local::LocalFileSystem;
     /// # use tempfile::tempdir;
     /// # use object_store::{path::Path, ObjectStore, ObjectStoreExt};
@@ -1445,6 +1477,7 @@ pub trait ObjectStoreExt: ObjectStore {
     ///     let bytes = get_result.bytes().await.expect("Failed to read bytes");
     ///     println!("Retrieved content: {}", String::from_utf8_lossy(&bytes));
     /// }
+    /// # }
     /// ```
     fn get(&self, location: &Path) -> impl Future<Output = Result<GetResult>>;
 
@@ -1460,6 +1493,8 @@ pub trait ObjectStoreExt: ObjectStore {
     /// This example uses a basic local filesystem object store to get a byte range from an object.
     ///
     /// ```ignore-wasm32
+    /// # #[cfg(feature = "fs")]
+    /// # fn docs_fs() {
     /// # use object_store::local::LocalFileSystem;
     /// # use tempfile::tempdir;
     /// # use object_store::{path::Path, ObjectStore, ObjectStoreExt};
@@ -1482,6 +1517,7 @@ pub trait ObjectStoreExt: ObjectStore {
     ///         .expect("Failed to get object");
     ///     println!("Retrieved range [0-5]: {}", String::from_utf8_lossy(&bytes));
     /// }
+    /// # }
     /// ```
     fn get_range(&self, location: &Path, range: Range<u64>) -> impl Future<Output = Result<Bytes>>;
 
@@ -2386,6 +2422,12 @@ mod tests {
 
     use chrono::TimeZone;
 
+    #[cfg(any(
+        feature = "azure-base",
+        feature = "aws-base",
+        feature = "gcp-base",
+        feature = "reqwest"
+    ))]
     macro_rules! maybe_skip_integration {
         () => {
             if std::env::var("TEST_INTEGRATION").is_err() {
@@ -2394,6 +2436,12 @@ mod tests {
             }
         };
     }
+    #[cfg(any(
+        feature = "azure-base",
+        feature = "aws-base",
+        feature = "gcp-base",
+        feature = "reqwest"
+    ))]
     pub(crate) use maybe_skip_integration;
 
     /// Test that the returned stream does not borrow the lifetime of Path

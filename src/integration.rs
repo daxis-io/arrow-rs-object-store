@@ -24,13 +24,14 @@
 //!
 //! They are intended solely for testing purposes.
 
+#[cfg(feature = "tokio")]
+use crate::WriteMultipart;
 use crate::list::{PaginatedListOptions, PaginatedListStore};
 use crate::multipart::MultipartStore;
 use crate::path::Path;
 use crate::{
     Attribute, Attributes, DynObjectStore, Error, GetOptions, GetRange, MultipartUpload,
     ObjectStore, ObjectStoreExt, PutMode, PutMultipartOptions, PutPayload, UpdateVersion,
-    WriteMultipart,
 };
 use bytes::Bytes;
 use futures_util::stream::FuturesUnordered;
@@ -739,37 +740,40 @@ pub async fn stream_get(storage: &DynObjectStore) {
     // Can overwrite some storage
     // Sizes chosen to ensure we write three parts
     let data = get_chunks(3_200_000, 7);
-    let bytes_expected = data.concat();
-    let upload = storage.put_multipart(&location).await.unwrap();
-    let mut writer = WriteMultipart::new(upload);
-    for chunk in &data {
-        writer.write(chunk)
+    #[cfg(feature = "tokio")]
+    {
+        let bytes_expected = data.concat();
+        let upload = storage.put_multipart(&location).await.unwrap();
+        let mut writer = WriteMultipart::new(upload);
+        for chunk in &data {
+            writer.write(chunk)
+        }
+        writer.finish().await.unwrap();
+        let bytes_written = storage.get(&location).await.unwrap().bytes().await.unwrap();
+        assert_eq!(bytes_expected, bytes_written);
+
+        let location = Path::from("test_dir/test_put_part.txt");
+        let upload = storage.put_multipart(&location).await.unwrap();
+        let mut write = WriteMultipart::new(upload);
+        write.put(vec![0; 2].into());
+        write.put(vec![3; 4].into());
+        write.finish().await.unwrap();
+
+        let meta = storage.head(&location).await.unwrap();
+        assert_eq!(meta.size, 6);
+
+        let location = Path::from("test_dir/test_put_part_mixed.txt");
+        let upload = storage.put_multipart(&location).await.unwrap();
+        let mut write = WriteMultipart::new(upload);
+        write.put(vec![0; 2].into());
+        write.write(&[1, 2, 3]);
+        write.put(vec![4, 5, 6, 7].into());
+        write.finish().await.unwrap();
+
+        let r = storage.get(&location).await.unwrap();
+        let r = r.bytes().await.unwrap();
+        assert_eq!(r.as_ref(), &[0, 0, 1, 2, 3, 4, 5, 6, 7]);
     }
-    writer.finish().await.unwrap();
-    let bytes_written = storage.get(&location).await.unwrap().bytes().await.unwrap();
-    assert_eq!(bytes_expected, bytes_written);
-
-    let location = Path::from("test_dir/test_put_part.txt");
-    let upload = storage.put_multipart(&location).await.unwrap();
-    let mut write = WriteMultipart::new(upload);
-    write.put(vec![0; 2].into());
-    write.put(vec![3; 4].into());
-    write.finish().await.unwrap();
-
-    let meta = storage.head(&location).await.unwrap();
-    assert_eq!(meta.size, 6);
-
-    let location = Path::from("test_dir/test_put_part_mixed.txt");
-    let upload = storage.put_multipart(&location).await.unwrap();
-    let mut write = WriteMultipart::new(upload);
-    write.put(vec![0; 2].into());
-    write.write(&[1, 2, 3]);
-    write.put(vec![4, 5, 6, 7].into());
-    write.finish().await.unwrap();
-
-    let r = storage.get(&location).await.unwrap();
-    let r = r.bytes().await.unwrap();
-    assert_eq!(r.as_ref(), &[0, 0, 1, 2, 3, 4, 5, 6, 7]);
 
     // We can abort an empty write
     let location = Path::from("test_dir/test_abort_upload.txt");

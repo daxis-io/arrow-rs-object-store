@@ -690,6 +690,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "reqwest")]
     #[tokio::test]
     async fn s3_test() {
         maybe_skip_integration!();

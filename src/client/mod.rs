@@ -28,8 +28,16 @@ pub(crate) mod backoff;
 ))]
 mod dns;
 
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg(test)]
+#[cfg(all(
+    test,
+    not(target_arch = "wasm32"),
+    any(
+        feature = "reqwest",
+        feature = "aws-base",
+        feature = "gcp-base",
+        feature = "azure-base"
+    )
+))]
 pub(crate) mod mock_server;
 
 pub(crate) mod retry;

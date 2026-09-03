@@ -59,6 +59,13 @@ supplies JavaScript futures, timers, time, and jitter. It does not select
 Tokio, Hyper, a native TLS implementation, or filesystem support. TLS is
 provided by the browser.
 
+This is an intentional feature-level compatibility exception from upstream
+object_store 0.14.1, where `http-base` reached shared cloud dependencies that
+also enabled the object_store `tokio` feature. In this browser candidate,
+`http-base` is host-neutral and no longer implicitly enables Tokio-owned
+utilities. Consumers of `buffered`, `limit`, `throttle`, or other Tokio-owned
+APIs must enable `tokio` explicitly.
+
 The upstream-compatible default-feature build also compiles for this target:
 
 ```

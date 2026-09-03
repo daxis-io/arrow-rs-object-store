@@ -29,7 +29,7 @@ pub(crate) struct RetryRuntime {
 
 enum RuntimeInner {
     #[cfg(all(
-        feature = "tokio",
+        any(feature = "tokio", test),
         not(all(target_arch = "wasm32", target_os = "unknown"))
     ))]
     Native(std::time::Instant),
@@ -48,7 +48,7 @@ impl RetryRuntime {
         }
 
         #[cfg(all(
-            feature = "tokio",
+            any(feature = "tokio", test),
             not(all(target_arch = "wasm32", target_os = "unknown"))
         ))]
         {
@@ -66,7 +66,7 @@ impl RetryRuntime {
     pub(crate) fn elapsed(&self) -> Duration {
         match &self.inner {
             #[cfg(all(
-                feature = "tokio",
+                any(feature = "tokio", test),
                 not(all(target_arch = "wasm32", target_os = "unknown"))
             ))]
             RuntimeInner::Native(start) => start.elapsed(),
@@ -80,7 +80,7 @@ impl RetryRuntime {
         let _ = duration;
         match &self.inner {
             #[cfg(all(
-                feature = "tokio",
+                any(feature = "tokio", test),
                 not(all(target_arch = "wasm32", target_os = "unknown"))
             ))]
             RuntimeInner::Native(_) => {
@@ -110,7 +110,7 @@ impl RetryRuntime {
     test,
     not(any(
         all(
-            feature = "tokio",
+            any(feature = "tokio", test),
             not(all(target_arch = "wasm32", target_os = "unknown"))
         ),
         all(feature = "web", target_arch = "wasm32", target_os = "unknown")

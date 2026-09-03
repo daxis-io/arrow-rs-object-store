@@ -193,10 +193,13 @@ mod tests {
 
         for chunk_size in [10, 20, 31] {
             let store = ChunkedStore::new(Arc::clone(&store), chunk_size);
+            #[cfg(feature = "fs")]
             let mut s = match store.get(&location).await.unwrap().payload {
                 GetResultPayload::Stream(s) => s,
                 _ => unreachable!(),
             };
+            #[cfg(not(feature = "fs"))]
+            let GetResultPayload::Stream(mut s) = store.get(&location).await.unwrap().payload;
 
             let mut remaining = 1001;
             while let Some(next) = s.next().await {

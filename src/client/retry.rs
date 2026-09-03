@@ -547,23 +547,38 @@ impl RetryExt for HttpRequestBuilder {
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "reqwest")]
     use crate::RetryConfig;
+    #[cfg(feature = "reqwest")]
     use crate::client::mock_server::MockServer;
-    use crate::client::retry::{RequestError, RetryContext, RetryExt, body_contains_error};
+    use crate::client::retry::body_contains_error;
+    #[cfg(feature = "reqwest")]
+    use crate::client::retry::{RequestError, RetryContext, RetryExt};
+    #[cfg(feature = "reqwest")]
     use crate::client::{HttpClient, HttpError, HttpErrorKind, HttpResponse};
-    use http::Method;
-    use http::StatusCode;
+    #[cfg(feature = "reqwest")]
+    use http::{Method, StatusCode};
+    #[cfg(feature = "reqwest")]
     use hyper::Response;
+    #[cfg(feature = "reqwest")]
     use hyper::header::LOCATION;
+    #[cfg(feature = "reqwest")]
     use hyper::server::conn::http1;
+    #[cfg(feature = "reqwest")]
     use hyper::service::service_fn;
+    #[cfg(feature = "reqwest")]
     use hyper_util::rt::TokioIo;
     #[cfg(feature = "reqwest")]
     use reqwest::Client;
+    #[cfg(feature = "reqwest")]
     use std::convert::Infallible;
+    #[cfg(feature = "reqwest")]
     use std::error::Error;
+    #[cfg(feature = "reqwest")]
     use std::time::Duration;
+    #[cfg(feature = "reqwest")]
     use tokio::net::TcpListener;
+    #[cfg(feature = "reqwest")]
     use tokio::time::timeout;
 
     #[test]
