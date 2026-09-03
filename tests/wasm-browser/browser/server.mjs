@@ -353,6 +353,13 @@ const redirectServer = https.createServer(tlsOptions, (request, response) => {
     response.end("helloworld");
     return;
   }
+  if (name === "strict-direct-https") {
+    const state = stateFor(name);
+    state.requests.push({ range: request.headers.range ?? null, ifRange: request.headers["if-range"] ?? null });
+    response.writeHead(200, { ...cors, "Content-Length": "10", ETag: '"v1"' });
+    response.end("helloworld");
+    return;
+  }
   if (name === "redirect-http" || name === "redirect-https") {
     const state = stateFor(name);
     state.requests.push({ range: request.headers.range ?? null, ifRange: request.headers["if-range"] ?? null });

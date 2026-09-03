@@ -220,9 +220,29 @@ type StrictFetchClosure = Closure<dyn FnMut(JsValue, JsValue) -> js_sys::Promise
     target_arch = "wasm32",
     target_os = "unknown"
 ))]
+enum StrictFetchState {
+    Uninitialized,
+    Owned {
+        wrapper_value: JsValue,
+        _wrapper_closure: StrictFetchClosure,
+    },
+    Poisoned {
+        reason: String,
+        // A successful assignment may have installed this function even when
+        // read-back verification fails. Keep its Rust closure alive.
+        _wrapper_closure: Option<StrictFetchClosure>,
+    },
+}
+
+#[cfg(all(
+    feature = "reqwest",
+    feature = "web",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
 thread_local! {
-    static STRICT_FETCH_WRAPPER: std::cell::RefCell<Option<StrictFetchClosure>> =
-        const { std::cell::RefCell::new(None) };
+    static STRICT_FETCH_STATE: std::cell::RefCell<StrictFetchState> =
+        const { std::cell::RefCell::new(StrictFetchState::Uninitialized) };
 }
 
 #[cfg(all(
@@ -314,60 +334,184 @@ fn install_strict_fetch_wrapper() -> Result<(), BrowserFetchPolicyInstallError> 
     // strict object_store requests are cloned with `redirect: "manual"`. The
     // marker is removed before dispatch and all unmarked Fetch calls preserve
     // their original input and init arguments.
-    STRICT_FETCH_WRAPPER.with(|installed| {
-        if installed.borrow().is_some() {
-            return Ok(());
-        }
+    let existing = STRICT_FETCH_STATE.with(|state| match &*state.borrow() {
+        StrictFetchState::Uninitialized => None,
+        StrictFetchState::Owned { .. } => Some(Ok(())),
+        StrictFetchState::Poisoned { reason, .. } => Some(Err(BrowserFetchPolicyInstallError(
+            strict_fetch_policy_error(reason),
+        ))),
+    });
+    if let Some(existing) = existing {
+        existing?;
+        return validate_strict_fetch_ownership();
+    }
 
-        let global = js_sys::global();
-        let original = js_sys::Reflect::get(&global, &JsValue::from_str("fetch"))
-            .and_then(|value| value.dyn_into::<js_sys::Function>())
-            .map_err(|error| {
-                BrowserFetchPolicyInstallError(format!(
-                    "browser global Fetch is unavailable: {error:?}"
-                ))
-            })?;
-        let wrapper_global = global.clone();
-        let wrapper_fetch = original.clone();
-        let wrapper = Closure::wrap(Box::new(move |input: JsValue, init: JsValue| {
-            let request = match strict_fetch_request(&input) {
-                Ok(Some(request)) => request,
-                Ok(None) => return call_fetch(&wrapper_fetch, &wrapper_global, &input, &init),
-                Err(error) => return rejected_promise(error),
-            };
-            let promise = call_fetch(
-                &wrapper_fetch,
-                &wrapper_global,
-                &request,
-                &JsValue::UNDEFINED,
-            );
-            wasm_bindgen_futures::future_to_promise(async move {
-                match wasm_bindgen_futures::JsFuture::from(promise).await {
-                    Ok(response) => {
-                        let response_type =
-                            js_sys::Reflect::get(&response, &JsValue::from_str("type"))?;
-                        if response_type.as_string().as_deref() == Some("opaqueredirect") {
-                            Err(JsValue::from_str(STRICT_REDIRECT_SENTINEL))
-                        } else {
-                            Ok(response)
-                        }
+    let global = js_sys::global();
+    let original = js_sys::Reflect::get(&global, &JsValue::from_str("fetch"))
+        .and_then(|value| value.dyn_into::<js_sys::Function>())
+        .map_err(|error| {
+            poison_strict_fetch(
+                format!("browser global Fetch is unavailable: {error:?}"),
+                None,
+            )
+        })?;
+    let wrapper_global = global.clone();
+    let wrapper_fetch = original.clone();
+    let wrapper = Closure::wrap(Box::new(move |input: JsValue, init: JsValue| {
+        let request = match strict_fetch_request(&input) {
+            Ok(Some(request)) => request,
+            Ok(None) => return call_fetch(&wrapper_fetch, &wrapper_global, &input, &init),
+            Err(error) => return rejected_promise(error),
+        };
+        let promise = call_fetch(
+            &wrapper_fetch,
+            &wrapper_global,
+            &request,
+            &JsValue::UNDEFINED,
+        );
+        wasm_bindgen_futures::future_to_promise(async move {
+            match wasm_bindgen_futures::JsFuture::from(promise).await {
+                Ok(response) => {
+                    let response_type =
+                        js_sys::Reflect::get(&response, &JsValue::from_str("type"))?;
+                    if response_type.as_string().as_deref() == Some("opaqueredirect") {
+                        Err(JsValue::from_str(STRICT_REDIRECT_SENTINEL))
+                    } else {
+                        Ok(response)
                     }
-                    Err(error) => Err(error),
                 }
-            })
+                Err(error) => Err(error),
+            }
         })
-            as Box<dyn FnMut(JsValue, JsValue) -> js_sys::Promise>);
-
-        js_sys::Reflect::set(&global, &JsValue::from_str("fetch"), wrapper.as_ref()).map_err(
-            |error| {
-                BrowserFetchPolicyInstallError(format!(
-                    "failed to install strict browser Fetch policy: {error:?}"
-                ))
-            },
-        )?;
-        *installed.borrow_mut() = Some(wrapper);
-        Ok(())
     })
+        as Box<dyn FnMut(JsValue, JsValue) -> js_sys::Promise>);
+    let wrapper_value = wrapper.as_ref().clone();
+
+    match js_sys::Reflect::set(&global, &JsValue::from_str("fetch"), &wrapper_value) {
+        Err(error) => {
+            return Err(poison_strict_fetch(
+                format!("global Fetch assignment threw: {error:?}"),
+                Some(wrapper),
+            ));
+        }
+        Ok(false) => {
+            return Err(poison_strict_fetch(
+                "global Fetch rejected assignment".into(),
+                Some(wrapper),
+            ));
+        }
+        Ok(true) => {}
+    }
+
+    let observed = match js_sys::Reflect::get(&global, &JsValue::from_str("fetch")) {
+        Ok(observed) => observed,
+        Err(error) => {
+            return Err(poison_strict_fetch(
+                format!("global Fetch read-back threw: {error:?}"),
+                Some(wrapper),
+            ));
+        }
+    };
+    if observed.dyn_ref::<js_sys::Function>().is_none() {
+        return Err(poison_strict_fetch(
+            "global Fetch read-back is not callable".into(),
+            Some(wrapper),
+        ));
+    }
+    if !js_sys::Object::is(&observed, &wrapper_value) {
+        return Err(poison_strict_fetch(
+            "global Fetch did not retain the installed wrapper".into(),
+            Some(wrapper),
+        ));
+    }
+
+    STRICT_FETCH_STATE.with(|state| {
+        *state.borrow_mut() = StrictFetchState::Owned {
+            wrapper_value,
+            _wrapper_closure: wrapper,
+        };
+    });
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "reqwest",
+    feature = "web",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
+fn strict_fetch_policy_error(reason: &str) -> String {
+    format!("strict browser Fetch redirect-policy enforcement failed: {reason}")
+}
+
+#[cfg(all(
+    feature = "reqwest",
+    feature = "web",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
+fn poison_strict_fetch(
+    reason: String,
+    wrapper_closure: Option<StrictFetchClosure>,
+) -> BrowserFetchPolicyInstallError {
+    STRICT_FETCH_STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        let previous = std::mem::replace(&mut *state, StrictFetchState::Uninitialized);
+        let wrapper_closure = wrapper_closure.or_else(|| match previous {
+            StrictFetchState::Owned {
+                _wrapper_closure, ..
+            }
+            | StrictFetchState::Poisoned {
+                _wrapper_closure: Some(_wrapper_closure),
+                ..
+            } => Some(_wrapper_closure),
+            StrictFetchState::Uninitialized
+            | StrictFetchState::Poisoned {
+                _wrapper_closure: None,
+                ..
+            } => None,
+        });
+        *state = StrictFetchState::Poisoned {
+            reason: reason.clone(),
+            _wrapper_closure: wrapper_closure,
+        };
+    });
+    BrowserFetchPolicyInstallError(strict_fetch_policy_error(&reason))
+}
+
+#[cfg(all(
+    feature = "reqwest",
+    feature = "web",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
+fn validate_strict_fetch_ownership() -> Result<(), BrowserFetchPolicyInstallError> {
+    let expected = STRICT_FETCH_STATE.with(|state| match &*state.borrow() {
+        StrictFetchState::Owned { wrapper_value, .. } => Ok(wrapper_value.clone()),
+        StrictFetchState::Poisoned { reason, .. } => Err(BrowserFetchPolicyInstallError(
+            strict_fetch_policy_error(reason),
+        )),
+        StrictFetchState::Uninitialized => Err(BrowserFetchPolicyInstallError(
+            strict_fetch_policy_error("strict Fetch wrapper is not installed"),
+        )),
+    })?;
+
+    let global = js_sys::global();
+    let observed = js_sys::Reflect::get(&global, &JsValue::from_str("fetch"))
+        .map_err(|error| format!("global Fetch ownership read threw: {error:?}"));
+    let verification = observed.and_then(|observed| {
+        if observed.dyn_ref::<js_sys::Function>().is_none() {
+            return Err("global Fetch is no longer callable".into());
+        }
+        if !js_sys::Object::is(&observed, &expected) {
+            return Err("global Fetch wrapper ownership was lost".into());
+        }
+        Ok(())
+    });
+    if let Err(reason) = verification {
+        return Err(poison_strict_fetch(reason, None));
+    }
+    Ok(())
 }
 
 #[cfg(all(
@@ -757,13 +901,25 @@ impl HttpService for BrowserReqwestClient {
         let (tx_parts, rx_parts) = oneshot::channel();
         let (abort_handle, abort_registration) = AbortHandle::new_pair();
         let abort_guard = AbortOnDrop(abort_handle);
-        let res_fut = self.client.execute(req);
+        let client = self.client.clone();
+        let strict_https_policy = !self.allow_http;
         let request_started = web_time::Instant::now();
         let timeout = self.timeout;
         let read_timeout = self.read_timeout;
 
         spawn_local(async move {
             let bridge = async move {
+                if strict_https_policy {
+                    if let Err(error) = validate_strict_fetch_ownership() {
+                        let _ = tx_parts.send(Err(HttpError::new(HttpErrorKind::Policy, error)));
+                        drop(tx);
+                        return;
+                    }
+                }
+                // reqwest performs the global Fetch lookup when this future is
+                // first polled. Keep creation and first poll adjacent to the
+                // ownership check above, before constructing timeout resources.
+                let res_fut = client.execute(req);
                 let response = match browser_phase_timeout(request_started, timeout, None) {
                     Some((timeout, timeout_error)) => {
                         let request = Box::pin(res_fut);
@@ -881,13 +1037,16 @@ impl HttpConnector for ReqwestConnector {
                     source: Box::new(BrowserConnectTimeoutUnsupported),
                 });
             }
-            install_strict_fetch_wrapper().map_err(|source| crate::Error::Generic {
-                store: "HTTP",
-                source: Box::new(source),
-            })?;
+            let allow_http = options.allow_http.get()?;
+            if !allow_http {
+                install_strict_fetch_wrapper().map_err(|source| crate::Error::Generic {
+                    store: "HTTP",
+                    source: Box::new(source),
+                })?;
+            }
             let client = BrowserReqwestClient {
                 client: options.client()?,
-                allow_http: options.allow_http.get()?,
+                allow_http,
                 timeout: options.timeout.as_ref().map(|x| x.get()).transpose()?,
                 read_timeout: options.read_timeout.as_ref().map(|x| x.get()).transpose()?,
             };

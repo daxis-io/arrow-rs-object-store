@@ -29,6 +29,12 @@ use std::error::Error as StdError;
 use std::time::Duration;
 use wasm_bindgen::prelude::*;
 
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = globalThis, js_name = __objectStoreBeforeStrictDispatch)]
+    fn before_strict_dispatch();
+}
+
 fn retry_config(backoff_ms: u64) -> RetryConfig {
     RetryConfig {
         backoff: BackoffConfig {
@@ -232,6 +238,119 @@ async fn expect_transport_policy_error(base_url: &str, case: &str) -> Result<Str
     }
 }
 
+fn is_strict_fetch_policy_error(error: &Error) -> bool {
+    error
+        .to_string()
+        .contains("strict browser Fetch redirect-policy enforcement")
+}
+
+async fn expect_strict_fetch_install_failure(base_url: &str) -> Result<String, JsValue> {
+    for _ in 0..2 {
+        match strict_store(base_url, 20) {
+            Err(error) if is_strict_fetch_policy_error(&error) => {}
+            Err(error) => {
+                return Err(js_error(format!(
+                    "strict Fetch installation returned the wrong error: {error:?}"
+                )));
+            }
+            Ok(store) => {
+                let result = store.get(&Path::from("redirect-https")).await;
+                return Err(js_error(format!(
+                    "strict Fetch installation unexpectedly built a connector: {result:?}"
+                )));
+            }
+        }
+    }
+    Ok("policy:fetch-install-failure".into())
+}
+
+async fn strict_fetch_positive_controls(base_url: &str) -> Result<String, JsValue> {
+    let store = strict_store(base_url, 20).map_err(js_error)?;
+    for _ in 0..2 {
+        let bytes = store
+            .get(&Path::from("strict-direct-https"))
+            .await
+            .map_err(js_error)?
+            .bytes()
+            .await
+            .map_err(js_error)?;
+        if bytes.as_ref() != b"helloworld" {
+            return Err(js_error(format!(
+                "wrong strict direct HTTPS bytes: {bytes:?}"
+            )));
+        }
+    }
+    let error = store
+        .get(&Path::from("redirect-https"))
+        .await
+        .expect_err("owned strict Fetch must reject redirects");
+    if !has_http_error_kind(&error, HttpErrorKind::Policy) {
+        return Err(js_error(format!(
+            "owned strict Fetch returned the wrong redirect error: {error:?}"
+        )));
+    }
+    Ok("policy:strict-owned-multiple".into())
+}
+
+async fn expect_strict_fetch_ownership_loss(base_url: &str) -> Result<String, JsValue> {
+    let store = strict_store(base_url, 20).map_err(js_error)?;
+    let bytes = store
+        .get(&Path::from("strict-direct-https"))
+        .await
+        .map_err(js_error)?
+        .bytes()
+        .await
+        .map_err(js_error)?;
+    if bytes.as_ref() != b"helloworld" {
+        return Err(js_error(format!(
+            "wrong strict ownership setup bytes: {bytes:?}"
+        )));
+    }
+
+    before_strict_dispatch();
+    let error = store
+        .get(&Path::from("redirect-https"))
+        .await
+        .expect_err("strict request must fail after Fetch ownership is lost");
+    if !has_http_error_kind(&error, HttpErrorKind::Policy) {
+        return Err(js_error(format!(
+            "Fetch ownership loss returned the wrong error: {error:?}"
+        )));
+    }
+    match strict_store(base_url, 20) {
+        Err(error) if is_strict_fetch_policy_error(&error) => {}
+        Err(error) => {
+            return Err(js_error(format!(
+                "poisoned strict Fetch returned the wrong error: {error:?}"
+            )));
+        }
+        Ok(_) => {
+            return Err(js_error(
+                "strict Fetch state was not poisoned after ownership loss",
+            ));
+        }
+    }
+    Ok("policy:fetch-ownership-lost".into())
+}
+
+async fn allow_http_redirect_succeeds(base_url: &str) -> Result<String, JsValue> {
+    let store = store(base_url, 20).map_err(js_error)?;
+    let bytes = store
+        .get(&Path::from("redirect-https"))
+        .await
+        .map_err(js_error)?
+        .bytes()
+        .await
+        .map_err(js_error)?;
+    if bytes.as_ref() == b"helloworld" {
+        Ok("bytes:allow-http-redirect".into())
+    } else {
+        Err(js_error(format!(
+            "wrong allow-http redirect bytes: {bytes:?}"
+        )))
+    }
+}
+
 async fn allow_http_succeeds(base_url: &str) -> Result<String, JsValue> {
     let store = store(base_url, 20).map_err(js_error)?;
     let bytes = store
@@ -418,7 +537,13 @@ pub async fn run_case(base_url: String, case: String) -> Result<String, JsValue>
         "strict-direct-http" | "strict-other-scheme" | "redirect-http" | "redirect-https" => {
             expect_transport_policy_error(&base_url, &case).await
         }
+        "fetch-install-non-writable" | "fetch-install-readback-mismatch" => {
+            expect_strict_fetch_install_failure(&base_url).await
+        }
+        "fetch-ownership-loss" => expect_strict_fetch_ownership_loss(&base_url).await,
+        "strict-owned-multiple" => strict_fetch_positive_controls(&base_url).await,
         "allow-http" => allow_http_succeeds(&base_url).await,
+        "allow-http-redirect" => allow_http_redirect_succeeds(&base_url).await,
         "explicit-connect-timeout" => explicit_connect_timeout_is_unsupported(&base_url),
         "disabled-overall-delayed-headers" => {
             disabled_overall_timeout_allows_delayed_headers(&base_url).await

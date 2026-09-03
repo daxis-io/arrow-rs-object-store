@@ -2,6 +2,22 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { spawn } from "node:child_process";
 import test from "node:test";
+import { assertNoDeniedPackages } from "./check-policy.mjs";
+
+for (const packageName of ["cc", "mio", "socket2"]) {
+  test(`browser dependency policy rejects exact package ${packageName}`, () => {
+    assert.throws(
+      () => assertNoDeniedPackages(`object_store v0.14.1\n${packageName} v1.0.0\n`),
+      new RegExp(`production WASM closure: ${packageName}$`),
+    );
+  });
+}
+
+test("browser dependency policy does not reject package-name substrings", () => {
+  assert.doesNotThrow(() =>
+    assertNoDeniedPackages("object_store v0.14.1\nmy-cc-helper v1.0.0\nmio-adapter v1.0.0\n"),
+  );
+});
 
 test("two-origin fixture records exact range and If-Range headers", async (t) => {
   const server = spawn(process.execPath, ["./server.mjs"], { cwd: import.meta.dirname, stdio: ["ignore", "pipe", "pipe"] });

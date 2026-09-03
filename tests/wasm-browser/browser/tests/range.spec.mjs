@@ -14,7 +14,7 @@ async function reset(caseName) {
   expect(response.ok).toBeTruthy();
 }
 
-async function run(page, caseName) {
+async function run(page, caseName, beforeCase) {
   const messages = [];
   const pageErrors = [];
   const onConsole = (message) => {
@@ -50,6 +50,7 @@ async function run(page, caseName) {
   });
   await page.goto("/__page");
   await page.evaluate(() => window.objectStoreWasmReady);
+  if (beforeCase) await beforeCase(page);
   const outcome = await page.evaluate(
     async ({ base, name }) => {
       try {
@@ -62,7 +63,15 @@ async function run(page, caseName) {
       base:
         caseName === "cors-rejection"
           ? corsBase
-          : caseName === "redirect-http" || caseName === "redirect-https"
+          : [
+                "redirect-http",
+                "redirect-https",
+                "fetch-install-non-writable",
+                "fetch-install-readback-mismatch",
+                "fetch-ownership-loss",
+                "strict-owned-multiple",
+                "allow-http-redirect",
+              ].includes(caseName)
             ? tlsBase
             : caseName === "strict-other-scheme"
               ? "ftp://example.invalid"
@@ -91,6 +100,56 @@ async function run(page, caseName) {
     );
   }
   return outcome.value;
+}
+
+async function installNonWritableFetch(page) {
+  await page.evaluate(() => {
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, "fetch");
+    const originalFetch = globalThis.fetch;
+    const metrics = { invocations: 0 };
+    const instrumentedFetch = function (...args) {
+      metrics.invocations += 1;
+      return Reflect.apply(originalFetch, globalThis, args);
+    };
+    globalThis.__objectStoreFetchMetrics = metrics;
+    globalThis.__restoreObjectStoreFetch = () =>
+      Object.defineProperty(globalThis, "fetch", descriptor);
+    Object.defineProperty(globalThis, "fetch", {
+      value: instrumentedFetch,
+      writable: false,
+      configurable: true,
+      enumerable: descriptor?.enumerable ?? true,
+    });
+  });
+}
+
+async function installMisleadingFetchSetter(page) {
+  await page.evaluate(() => {
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, "fetch");
+    const originalFetch = globalThis.fetch;
+    const metrics = { invocations: 0 };
+    const instrumentedFetch = function (...args) {
+      metrics.invocations += 1;
+      return Reflect.apply(originalFetch, globalThis, args);
+    };
+    globalThis.__objectStoreFetchMetrics = metrics;
+    globalThis.__restoreObjectStoreFetch = () =>
+      Object.defineProperty(globalThis, "fetch", descriptor);
+    Object.defineProperty(globalThis, "fetch", {
+      get: () => instrumentedFetch,
+      set: () => {},
+      configurable: true,
+      enumerable: descriptor?.enumerable ?? true,
+    });
+  });
+}
+
+async function restoreFetch(page) {
+  await page.evaluate(() => globalThis.__restoreObjectStoreFetch?.());
+}
+
+async function fetchInvocations(page) {
+  return page.evaluate(() => globalThis.__objectStoreFetchMetrics?.invocations ?? 0);
 }
 
 async function timerMetrics(page) {
@@ -246,6 +305,78 @@ test("allow_http=true permits direct HTTP", async ({ page }) => {
   expect(await run(page, "allow-http")).toBe("bytes:allow-http");
   const observed = await state("read-timeout-cleared");
   expect(observed.requests).toHaveLength(1);
+});
+
+test("non-writable Fetch fails strict wrapper installation without dispatch", async ({ page }) => {
+  await reset("redirect-https");
+  try {
+    expect(await run(page, "fetch-install-non-writable", installNonWritableFetch)).toBe(
+      "policy:fetch-install-failure",
+    );
+    expect(await fetchInvocations(page)).toBe(0);
+    const observed = await state("redirect-https");
+    expect(observed.requests).toHaveLength(0);
+    expect(observed.destinationRequests).toBe(0);
+  } finally {
+    await restoreFetch(page);
+  }
+});
+
+test("successful Fetch assignment requires read-back identity", async ({ page }) => {
+  await reset("redirect-https");
+  try {
+    expect(await run(page, "fetch-install-readback-mismatch", installMisleadingFetchSetter)).toBe(
+      "policy:fetch-install-failure",
+    );
+    expect(await fetchInvocations(page)).toBe(0);
+    const observed = await state("redirect-https");
+    expect(observed.requests).toHaveLength(0);
+    expect(observed.destinationRequests).toBe(0);
+  } finally {
+    await restoreFetch(page);
+  }
+});
+
+test("strict dispatch fails closed after Fetch ownership is replaced", async ({ page }) => {
+  await reset("strict-direct-https");
+  await reset("redirect-https");
+  const result = await run(page, "fetch-ownership-loss", async (activePage) => {
+    await activePage.evaluate(() => {
+      const originalFetch = globalThis.fetch;
+      const metrics = { invocations: 0 };
+      globalThis.__objectStoreFetchMetrics = metrics;
+      globalThis.__objectStoreBeforeStrictDispatch = () => {
+        globalThis.fetch = function (...args) {
+          metrics.invocations += 1;
+          return Reflect.apply(originalFetch, globalThis, args);
+        };
+      };
+    });
+  });
+  expect(result).toBe("policy:fetch-ownership-lost");
+  expect(await fetchInvocations(page)).toBe(0);
+  expect((await state("strict-direct-https")).requests).toHaveLength(1);
+  const observed = await state("redirect-https");
+  expect(observed.requests).toHaveLength(0);
+  expect(observed.destinationRequests).toBe(0);
+});
+
+test("owned strict Fetch validates every request", async ({ page }) => {
+  await reset("strict-direct-https");
+  await reset("redirect-https");
+  expect(await run(page, "strict-owned-multiple")).toBe("policy:strict-owned-multiple");
+  expect((await state("strict-direct-https")).requests).toHaveLength(2);
+  const observed = await state("redirect-https");
+  expect(observed.requests).toHaveLength(1);
+  expect(observed.destinationRequests).toBe(0);
+});
+
+test("allow_http=true retains Fetch redirect behavior", async ({ page }) => {
+  await reset("redirect-https");
+  expect(await run(page, "allow-http-redirect")).toBe("bytes:allow-http-redirect");
+  const observed = await state("redirect-https");
+  expect(observed.requests).toHaveLength(1);
+  expect(observed.destinationRequests).toBe(1);
 });
 
 for (const caseName of ["redirect-http", "redirect-https"]) {
